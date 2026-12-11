@@ -8,8 +8,10 @@ import streamlit.components.v1 as components
 
 import engine_model as E
 import graphics as G
+import theme as T
 
 st.set_page_config(page_title="Shelby V8 Dyno Lab", page_icon="🏁", layout="wide")
+st.markdown(T.CSS, unsafe_allow_html=True)
 IN = 0.0254                                                    # [m/in]
 HERE = os.path.dirname(os.path.abspath(__file__))
 DND_DIR = os.path.join(HERE, "dnd_engine")                     # drag-and-drop picker: folder dnd_engine/ next to app.py
@@ -27,7 +29,7 @@ def chart(fig, key, modebar=True):
 # SESSION STATE AND NAVIGATION
 # ======================================================================
 DEFAULTS = dict(mode="Free Play", mission="Street Cruiser", disp=2, cam=2, rpm=6000, Di=2.00, De=1.60, rc=10.5,
-                hl="", runs=[], result=None, last_nonce=None)
+                hl="", runs=[], result=None, last_nonce=None, best={})
 for k, v in DEFAULTS.items():
     st.session_state.setdefault(k, v)
 S = st.session_state
@@ -36,8 +38,20 @@ TABS = ["🏠 Main Menu", "📘 Tutorial", "🔧 Engine Builder", "🔥 Thermo C
 if "goto" in S:                                                 # switch tab after "Run dyno" (must happen before st.tabs)
     S.nav = S.pop("goto")
 
-DISP_TILES = [{"id": 1, "label": "289 (4.7 L)"}, {"id": 2, "label": "351W (5.8 L)"}, {"id": 3, "label": "427 (7.0 L)"}]
-CAM_TILES = [{"id": 1, "label": "Street cam"}, {"id": 2, "label": "Sport cam"}, {"id": 3, "label": "Race cam"}]
+DISP_TILES = [{"id": 1, "label": "289", "sub": "4.7 L · small-block · short stroke"},
+              {"id": 2, "label": "351W", "sub": "5.8 L · tall-deck Windsor"},
+              {"id": 3, "label": "427", "sub": "7.0 L · FE big-block"}]
+CAM_TILES = [{"id": 1, "label": "STREET", "sub": "low-rpm torque · 6000 rpm limit"},
+             {"id": 2, "label": "SPORT", "sub": "mid-range · 6800 rpm limit"},
+             {"id": 3, "label": "RACE", "sub": "high-rpm power · 7800 rpm limit"}]
+MISSION_UI = {
+    "Street Cruiser": ("🛣️", ["≥ 350 hp", "reliability ≥ 85", "torque peak < 3500 rpm"]),
+    "Track Day": ("🏁", ["≥ 500 hp", "reliability ≥ 80"]),
+    "Rev King": ("⚡", ["≥ 85 hp/L", "reliability ≥ 80"]),
+    "All-Rounder": ("🏆", ["≥ 400 hp", "≥ 70 hp/L", "torque peak < 4500 rpm", "reliability ≥ 90"]),
+}
+MISSION_TARGETS = {"Street Cruiser": dict(hp=350, rel=85), "Track Day": dict(hp=500, rel=80),
+                   "Rev King": dict(rel=80), "All-Rounder": dict(hp=400, rel=90)}
 
 PART_INFO = {
     "disp": ("Displacement", "Total volume all 8 pistons sweep, V_d = (π/4)·B²·S·8. A bigger engine traps more air and fuel each "
@@ -71,7 +85,7 @@ def thermo_fig_cached(disp, cam, Di, De, rc, rpm):
 def dyno_fig_cached(disp, cam, rpm, Di, De, rc, mission):
     g, c = E.engine_specs(disp, cam)
     r = run_cached(disp, cam, rpm, Di, De, rc, mission)
-    return G.dyno_engine_figure(g, Di * IN, De * IN, rc, c, r["dyno"])
+    return G.dyno_engine_figure(g, Di * IN, De * IN, rc, c, r["dyno"], rpm)
 
 
 @st.cache_data(show_spinner=False)
@@ -114,38 +128,62 @@ def mark(part):
 # ======================================================================
 # HEADER
 # ======================================================================
-st.title("🏁 Shelby V8 Dyno Lab")
-st.caption("AME 310 Engineering Thermodynamics — a Ford V8 treated as a closed piston–cylinder system from intake-valve close "
-           "to exhaust-valve open. Build an engine, run the dyno, read the score.")
+_g, _c = E.engine_specs(S.disp, S.cam)
+st.markdown(T.hero(S.mode, S.mission if S.mode == "Mission" else "",
+                   [f"{_g['short']} V8", f"{_c['short']} cam", f"{S.rpm} rpm", f"CR {S.rc:.1f}", f"{len(S.runs)} runs"]),
+            unsafe_allow_html=True)
 tabs = st.tabs(TABS, key="nav", on_change="rerun")
 
 # ======================================================================
 # MAIN MENU
 # ======================================================================
 with tabs[0]:
-    c1, c2 = st.columns([1, 1.3])
+    st.markdown(T.panel_title("Select game mode"), unsafe_allow_html=True)
+    m1, m2 = st.columns(2)
+    with m1:
+        st.markdown(T.card("🔧", "FREE PLAY", "Build anything. The score rewards power (35 %), brake efficiency (25 %), "
+                           "reliability (25 %) and a wide torque band (15 %).", S.mode == "Free Play", S.best.get("Free Play"),
+                           ["no limits", "score out of 100"]), unsafe_allow_html=True)
+        if st.button("Select Free Play", width="stretch", key="sel_free"):
+            S.mode = "Free Play"; st.rerun()
+    with m2:
+        st.markdown(T.card("🎯", "MISSION MODE", "Four challenges with targets to hit. Each one is won by a different engine and cam "
+                           "combination.", S.mode == "Mission", None, ["4 missions", "pass / fail"]), unsafe_allow_html=True)
+        if st.button("Select Mission mode", width="stretch", key="sel_mis"):
+            S.mode = "Mission"; st.rerun()
+
+    if S.mode == "Mission":
+        st.markdown(T.panel_title("Choose your mission"), unsafe_allow_html=True)
+        cols = st.columns(4)
+        for col, (name, desc) in zip(cols, E.MISSIONS.items()):
+            icon, chips = MISSION_UI[name]
+            with col:
+                st.markdown(T.card(icon, name.upper(), desc.split(":")[0] + ".", S.mission == name, S.best.get(name), chips),
+                            unsafe_allow_html=True)
+                if st.button(("✓ Selected" if S.mission == name else "Select"), width="stretch", key=f"m_{name}",
+                             type="primary" if S.mission == name else "secondary"):
+                    S.mission = name; st.rerun()
+
+    st.markdown("")
+    c1, c2 = st.columns([1.5, 1])
     with c1:
-        st.subheader("Choose a game mode")
-        S.mode = st.radio("Mode", ["Free Play", "Mission"], index=0 if S.mode == "Free Play" else 1, horizontal=True)
-        if S.mode == "Mission":
-            names = list(E.MISSIONS)
-            S.mission = st.selectbox("Mission", names, index=names.index(S.mission))
-            st.info(E.MISSIONS[S.mission])
-        else:
-            st.info("Build anything you like. The score rewards power (35 %), brake thermal efficiency (25 %), "
-                    "reliability (25 %) and a wide torque band (15 %).")
-        st.markdown("""
-**How to play**
-1. New to engines? Start with the **📘 Tutorial** tab.
-2. **Engine Builder** – drag an engine and a cam onto the engine, set the rev limit, valve sizes and compression ratio.
-3. Press **Run dyno**. The app jumps to **Dyno & Score**: power and torque, a score out of 100, and one hint.
-4. **Thermo Cycle** – watch one cylinder go through a full cycle with its P–V diagram.
-5. **Compare Runs** – every run is saved so you can compare builds.
-""")
+        with st.container(border=True):
+            st.markdown(T.panel_title("427 FE big-block · drag to rotate"), unsafe_allow_html=True)
+            g3, c3 = E.engine_specs(3, 2)
+            chart(G.engine_3d_figure(g3, 2.10 * IN, 1.60 * IN, 10.5, c3, "", height=520), "menu3d")
     with c2:
-        g3, c3 = E.engine_specs(3, 2)
-        chart(G.engine_3d_figure(g3, 2.10 * IN, 1.60 * IN, 10.5, c3, "", height=500), "menu3d")
-        st.caption("427 FE V8 — drag to rotate, scroll to zoom.")
+        with st.container(border=True):
+            st.markdown(T.panel_title("How to play"), unsafe_allow_html=True)
+            for n_, (t_, d_) in enumerate([
+                    ("Learn", "New to engines? The 📘 Tutorial shows how every part moves."),
+                    ("Build", "Drag an engine and a cam onto the engine bay, then set rev limit, valves and compression."),
+                    ("Run", "Hit RUN DYNO. You jump straight to the dashboard: gauges, curves, score and a hint."),
+                    ("Study", "🔥 Thermo Cycle animates one cylinder with its P–V diagram and first-law check."),
+                    ("Compare", "⚖️ Compare Runs overlays every build you've tried.")], start=1):
+                st.markdown(T.kcard(f"{n_:02d} · {t_.upper()}", T.ORANGE, T.e(d_)), unsafe_allow_html=True)
+                st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
+            if st.button("START BUILDING →", type="primary", width="stretch", key="go_build"):
+                S.goto = "🔧 Engine Builder"; st.rerun()
 
 # ======================================================================
 # TUTORIAL
@@ -284,72 +322,82 @@ compared with its swept volume. **Valve float** – at very high rpm the springs
 # ENGINE BUILDER
 # ======================================================================
 with tabs[2]:
-    st.subheader("Engine Builder" + (f"  —  Mission: {S.mission}" if S.mode == "Mission" else "  —  Free Play"))
     g, c = E.engine_specs(S.disp, S.cam)
     Di, De = S.Di * IN, S.De * IN
-    left, mid, right = st.columns([0.95, 1.2, 1.15])
+    left, mid, right = st.columns([0.9, 1.2, 1.15])
 
     with mid:
-        st.markdown("**1–2. Drag an engine and a camshaft onto the engine** (orange = part being edited)")
-        svg = G.figure_to_svg(G.v8_front_figure(g, Di, De, S.rc, c, S.hl, height=520))
-        if dnd_engine is None:                                  # fallback if the component folder is missing
-            st.warning("Drag-and-drop is unavailable (the dnd_engine folder is missing), so use the buttons below.")
-            st.markdown(svg, unsafe_allow_html=True)
-            d_new = st.radio("Engine", [1, 2, 3], index=S.disp - 1, format_func=lambda i: DISP_TILES[i - 1]["label"], horizontal=True)
-            c_new = st.radio("Camshaft", [1, 2, 3], index=S.cam - 1, format_func=lambda i: CAM_TILES[i - 1]["label"], horizontal=True)
-            ev = None
-            if d_new != S.disp:
-                ev = {"kind": "disp", "id": d_new, "nonce": f"r{d_new}{c_new}"}
-            elif c_new != S.cam:
-                ev = {"kind": "cam", "id": c_new, "nonce": f"r{d_new}{c_new}"}
-        else:
-            ev = dnd_engine(svg=svg, engines=DISP_TILES, cams=CAM_TILES, disp=S.disp, cam=S.cam, key="dnd", default=None)
-        if ev and ev.get("nonce") != S.last_nonce:
-            S.last_nonce = ev["nonce"]
-            if ev["kind"] == "disp":
-                S.disp, S.hl = int(ev["id"]), "disp"
+        with st.container(border=True):
+            st.markdown(T.panel_title("Engine bay · drag parts onto the engine"), unsafe_allow_html=True)
+            svg = G.figure_to_svg(G.v8_front_figure(g, Di, De, S.rc, c, S.hl, height=520))
+            if dnd_engine is None:                                  # fallback if the component folder is missing
+                st.warning("Drag-and-drop is unavailable (the dnd_engine folder is missing), so use the buttons below.")
+                st.markdown(svg, unsafe_allow_html=True)
+                d_new = st.radio("Engine", [1, 2, 3], index=S.disp - 1, format_func=lambda i: DISP_TILES[i - 1]["label"], horizontal=True)
+                c_new = st.radio("Camshaft", [1, 2, 3], index=S.cam - 1, format_func=lambda i: CAM_TILES[i - 1]["label"], horizontal=True)
+                ev = None
+                if d_new != S.disp:
+                    ev = {"kind": "disp", "id": d_new, "nonce": f"r{d_new}{c_new}"}
+                elif c_new != S.cam:
+                    ev = {"kind": "cam", "id": c_new, "nonce": f"r{d_new}{c_new}"}
             else:
-                S.cam, S.hl = int(ev["id"]), "cam"
-            st.rerun()
+                ev = dnd_engine(svg=svg, engines=DISP_TILES, cams=CAM_TILES, disp=S.disp, cam=S.cam, key="dnd", default=None)
+            if ev and ev.get("nonce") != S.last_nonce:
+                S.last_nonce = ev["nonce"]
+                if ev["kind"] == "disp":
+                    S.disp, S.hl = int(ev["id"]), "disp"
+                else:
+                    S.cam, S.hl = int(ev["id"]), "cam"
+                st.rerun()
 
     with left:
-        st.markdown(f"**Engine:** {g['name']}  \n**Camshaft:** {c['name']}")
-        S.rpm = st.select_slider("3. Max RPM", options=list(range(4500, 8001, 250)), value=S.rpm, on_change=mark, args=("rpm",))
-        S.Di = st.slider("4. Intake valve diameter (in)", 1.60, 2.50, float(S.Di), 0.01, on_change=mark, args=("intake",))
-        S.De = st.slider("5. Exhaust valve diameter (in)", 1.30, 1.75, float(S.De), 0.01, on_change=mark, args=("exhaust",))
-        S.rc = st.slider("6. Compression ratio", 8.5, 12.5, float(S.rc), 0.1, on_change=mark, args=("cr",))
-        st.caption(f"Bore {g['bore'] / IN:.3f} in, stroke {g['stroke'] / IN:.3f} in, {g['cid']:.0f} cu in. "
-                   f"Cam: intake duration {c['durIn']:.0f}°, overlap {c['overlap']:.0f}°, lift {c['lift']:.2f} in.")
-        if S.hl in PART_INFO:
-            t, txt = PART_INFO[S.hl]
-            st.info(f"**Editing: {t}**\n\n{txt}")
-        else:
-            st.info("Move a control: the part you are editing is highlighted in orange on the drawings.")
-        if st.button("🏁 RUN DYNO", type="primary", width="stretch"):
-            with st.spinner("Running the dyno pull..."):
-                r = run_cached(S.disp, S.cam, S.rpm, S.Di, S.De, S.rc, S.mission if S.mode == "Mission" else "")
-            S.result = r
-            S.hint_repeat = (S.get("last_hint_key") == r["hint_key"])      # same hint twice in a row -> show the follow-up
-            S.last_hint_key = r["hint_key"]
-            n = len(S.runs) + 1
-            S.runs.append(dict(
-                label=f"Run {n}: {g['short']} {c['short']} {S.rpm} rpm",
-                inp=dict(Engine=g["short"], Cam=c["short"], **{"Max RPM": S.rpm, "Intake (in)": S.Di, "Exhaust (in)": S.De, "CR": S.rc}),
-                out={"Peak power (hp)": r["dyno"]["peakHp"], "@ rpm": r["dyno"]["rpmPeakHp"],
-                     "Peak torque (lb-ft)": r["dyno"]["peakTq"], "@ rpm ": r["dyno"]["rpmPeakTq"],
-                     "hp/L": r["dyno"]["hpPerL"], "Peak BTE (%)": 100 * r["dyno"]["peakBTE"],
-                     "Reliability": r["rel"]["total"], "Score": r["score"]["total"], "Grade": r["score"]["grade"],
-                     "Mission": "—" if r["mission"]["passed"] is None else ("PASS" if r["mission"]["passed"] else "FAIL")},
-                rpm=r["dyno"]["rpm"], hp=r["dyno"]["hp"], tq=r["dyno"]["lbft"]))
-            S.goto = "📈 Dyno & Score"
-            st.rerun()
-        st.caption(f"Mode: {S.mode}" + (f" — {S.mission}" if S.mode == "Mission" else ""))
+        with st.container(border=True):
+            st.markdown(T.panel_title("Control panel"), unsafe_allow_html=True)
+            st.markdown(f'<div class="chips" style="margin:0 0 10px"><span class="chip on">{T.e(g["name"])}</span>'
+                        f'<span class="chip on">{T.e(c["name"])} cam</span></div>', unsafe_allow_html=True)
+            S.rpm = st.select_slider("Max RPM", options=list(range(4500, 8001, 250)), value=S.rpm, on_change=mark, args=("rpm",))
+            S.Di = st.slider("Intake valve diameter (in)", 1.60, 2.50, float(S.Di), 0.01, on_change=mark, args=("intake",))
+            S.De = st.slider("Exhaust valve diameter (in)", 1.30, 1.75, float(S.De), 0.01, on_change=mark, args=("exhaust",))
+            S.rc = st.slider("Compression ratio", 8.5, 12.5, float(S.rc), 0.1, on_change=mark, args=("cr",))
+            st.markdown(f'<div class="chips" style="margin:2px 0 12px"><span class="chip">Bore {g["bore"] / IN:.3f} in</span>'
+                        f'<span class="chip">Stroke {g["stroke"] / IN:.3f} in</span><span class="chip">{g["cid"]:.0f} cu in</span>'
+                        f'<span class="chip">Cam lift {c["lift"]:.2f} in</span><span class="chip">Overlap {c["overlap"]:.0f}°</span></div>',
+                        unsafe_allow_html=True)
+            if S.hl in PART_INFO:
+                t, txt = PART_INFO[S.hl]
+                st.markdown(T.kcard(f"EDITING · {t.upper()}", T.ORANGE, T.e(txt)), unsafe_allow_html=True)
+            else:
+                st.markdown(T.kcard("TIP", T.ORANGE, "Move a control: the part you are editing glows orange on the drawings."),
+                            unsafe_allow_html=True)
+            st.markdown('<div style="height:10px"></div>', unsafe_allow_html=True)
+            if st.button("🏁 RUN DYNO", type="primary", width="stretch"):
+                with st.spinner("Strapping it to the dyno..."):
+                    r = run_cached(S.disp, S.cam, S.rpm, S.Di, S.De, S.rc, S.mission if S.mode == "Mission" else "")
+                S.result = r
+                S.hint_repeat = (S.get("last_hint_key") == r["hint_key"])      # same hint twice in a row -> show the follow-up
+                S.last_hint_key = r["hint_key"]
+                key_best = S.mission if S.mode == "Mission" else "Free Play"
+                if (S.mode == "Free Play" or r["mission"]["passed"]) and r["score"]["total"] > S.best.get(key_best, -1):
+                    S.best[key_best] = r["score"]["total"]
+                n = len(S.runs) + 1
+                S.runs.append(dict(
+                    label=f"Run {n}: {g['short']} {c['short']} {S.rpm} rpm",
+                    inp=dict(Engine=g["short"], Cam=c["short"], **{"Max RPM": S.rpm, "Intake (in)": S.Di, "Exhaust (in)": S.De, "CR": S.rc}),
+                    out={"Peak power (hp)": r["dyno"]["peakHp"], "@ rpm": r["dyno"]["rpmPeakHp"],
+                         "Peak torque (lb-ft)": r["dyno"]["peakTq"], "@ rpm ": r["dyno"]["rpmPeakTq"],
+                         "hp/L": r["dyno"]["hpPerL"], "Peak BTE (%)": 100 * r["dyno"]["peakBTE"],
+                         "Reliability": r["rel"]["total"], "Score": r["score"]["total"], "Grade": r["score"]["grade"],
+                         "Mission": "—" if r["mission"]["passed"] is None else ("PASS" if r["mission"]["passed"] else "FAIL")},
+                    rpm=r["dyno"]["rpm"], hp=r["dyno"]["hp"], tq=r["dyno"]["lbft"]))
+                S.goto = "📈 Dyno & Score"
+                st.rerun()
 
     with right:
-        st.markdown("**3D V8** (drag to rotate)")
-        chart(G.engine_3d_figure(g, Di, De, S.rc, c, S.hl, height=330), "v8_3d")
-        st.markdown("**3D piston and cylinder** (drag to rotate)")
-        chart(G.piston_3d_figure(g, Di, De, S.rc, c, 30, S.hl, height=620), "pist_3d")
+        with st.container(border=True):
+            st.markdown(T.panel_title("3D V8 · drag to rotate"), unsafe_allow_html=True)
+            chart(G.engine_3d_figure(g, Di, De, S.rc, c, S.hl, height=330), "v8_3d")
+            st.markdown(T.panel_title("Piston & cylinder cutaway"), unsafe_allow_html=True)
+            chart(G.piston_3d_figure(g, Di, De, S.rc, c, 30, S.hl, height=600), "pist_3d", modebar=False)
 
 # ======================================================================
 # THERMO CYCLE
@@ -406,75 +454,62 @@ with tabs[3]:
 with tabs[4]:
     r = S.result
     if r is None:
-        st.subheader("Dyno & Score")
+        st.markdown(T.panel_title("Dyno & Score"), unsafe_allow_html=True)
         st.info("Run the dyno in the Engine Builder first.")
     else:
         d, rel, sc, ms, inp = r["dyno"], r["rel"], r["score"], r["mission"], r["inp"]
-        st.subheader(f"Dyno & Score — {r['geom']['name']}, {r['cam']['name']} cam, {inp['maxRPM']} rpm limit")
-        if ms["passed"] is True:
-            st.success("✅ " + ms["summary"])
-        elif ms["passed"] is False:
-            st.error("❌ " + ms["summary"])
-        k = st.columns(6)
-        k[0].metric(f"Score (grade {sc['grade']})", f"{sc['total']:.1f} / 100")
-        k[1].metric(f"Peak power @ {d['rpmPeakHp']:.0f} rpm", f"{d['peakHp']:.0f} hp")
-        k[2].metric(f"Peak torque @ {d['rpmPeakTq']:.0f} rpm", f"{d['peakTq']:.0f} lb-ft")
-        k[3].metric("Reliability", f"{rel['total']:.0f} / 100")
-        k[4].metric("Peak brake efficiency", f"{100 * d['peakBTE']:.1f} %")
-        k[5].metric("Specific output", f"{d['hpPerL']:.1f} hp/L")
+        st.markdown(T.panel_title(f"Dyno cell · {r['geom']['name']} · {r['cam']['name']} cam · {inp['maxRPM']} rpm limit · CR {inp['rc']:.1f}"),
+                    unsafe_allow_html=True)
+        if ms["passed"] is not None:
+            st.markdown(T.banner(ms["passed"], ("MISSION COMPLETE · " if ms["passed"] else "MISSION NOT MET · ") + ms["name"].upper()),
+                        unsafe_allow_html=True)
+        chart(G.score_gauges(sc, d, rel, MISSION_TARGETS.get(ms["name"], {})), "gauges", modebar=False)
+        k = st.columns(4)
+        k[0].metric("Power peak", f"{d['rpmPeakHp']:.0f} rpm")
+        k[1].metric("Torque peak", f"{d['rpmPeakTq']:.0f} rpm")
+        k[2].metric("Specific output", f"{d['hpPerL']:.1f} hp/L")
+        k[3].metric("Torque band", f"{d['band']:.0f} rpm")
 
         mission = S.mission if S.mode == "Mission" and ms["passed"] is not None else ""
-        with st.spinner("Loading the dyno..."):
+        with st.spinner("Warming up the dyno..."):
             chart(dyno_fig_cached(inp["disp"], inp["cam"], inp["maxRPM"], inp["Di"], inp["De"], inp["rc"], mission), "dyno", modebar=False)
-        st.caption("Press **▶ Run dyno pull** to spin the engine up through the rev range. The pistons, rods and crankshaft "
-                   "move inside the see-through block while the power and torque curves are traced out at the same rpm.")
+        st.caption("Press **▶ RUN DYNO PULL**: the crank, rods, pistons and fan turn inside the see-through engine while the curves, "
+                   "tachometer and gauges follow the same rpm. The red tach zone is valve float; the white tick is your rev limit.")
 
-        c1, c2 = st.columns([1, 1])
+        c1, c2, c3 = st.columns([1.15, 1, 1])
         with c1:
-            st.markdown("**💡 Hint for your next run**")
-            if S.get("hint_repeat") and r.get("hint_more"):
-                st.info(r["hint"] + "\n\n**Still stuck?** " + r["hint_more"])
-            else:
-                st.info(r["hint"])
+            more = r.get("hint_more") if S.get("hint_repeat") else None
+            st.markdown(T.hint_box(r["hint"], more), unsafe_allow_html=True)
             if ms["criteria"]:
-                st.markdown("**Mission checklist**")
-                for lab, ok, val in ms["criteria"]:
-                    st.markdown(f"{'✅' if ok else '❌'} {lab} — *{val}*")
+                st.markdown('<div style="height:10px"></div>' + T.panel_title("Mission checklist"), unsafe_allow_html=True)
+                st.markdown("".join(T.check(ok, lab, val) for lab, ok, val in ms["criteria"]), unsafe_allow_html=True)
         with c2:
-            if rel["warnings"]:
-                st.markdown("**⚠️ Warnings**")
-                for w in rel["warnings"]:
-                    st.warning(w)
-            else:
-                st.markdown("**⚠️ Warnings**")
-                st.success("No limits exceeded.")
-
-        c3, c4 = st.columns(2)
+            with st.container(border=True):
+                st.markdown(T.panel_title("Score breakdown"), unsafe_allow_html=True)
+                cols_ = [T.BLUE, "#C39BD3", T.GREEN, T.ORANGE]
+                for nm, w, v, cc in zip(E.SCORE_NAMES, ["35 %", "25 %", "25 %", "15 %"], sc["values"], cols_):
+                    st.markdown(T.meter(nm, v, w, cc), unsafe_allow_html=True)
+                st.markdown(T.meter("TOTAL", sc["total"], None, T.ORANGE, fmt="{:.1f}"), unsafe_allow_html=True)
         with c3:
-            f2 = go.Figure()
-            f2.add_trace(go.Scatter(x=d["rpm"], y=100 * d["etaBrake"], name="Brake thermal efficiency (%)", line=dict(color=G.BLUE, width=3)))
-            f2.add_trace(go.Scatter(x=d["rpm"], y=100 * d["VE"], name="Volumetric efficiency (%)", line=dict(color=G.ORANGE, width=3)))
-            f2.update_layout(height=340, title="Efficiency and breathing", margin=dict(l=10, r=10, t=40, b=10),
-                             legend=dict(orientation="h", y=-0.25), xaxis_title="Engine speed (rpm)", yaxis_title="%")
-            chart(f2, "eff")
-        with c4:
-            labs = ["Power (35 %)", "Efficiency (25 %)", "Reliability (25 %)", "Torque band (15 %)"]
-            f3 = go.Figure(go.Bar(x=sc["values"], y=labs, orientation="h", marker_color=[G.BLUE, "#7FB3E0", G.GREEN, G.ORANGE],
-                                  text=[f"{v:.0f}" for v in sc["values"]], textposition="outside"))
-            f3.update_layout(height=340, title="Score breakdown (each out of 100)", margin=dict(l=10, r=30, t=40, b=10),
-                             xaxis=dict(range=[0, 110]))
-            chart(f3, "scorebar")
-        with st.expander("Reliability details"):
-            f = rel["factors"]
-            st.markdown(f"""
-| Factor | Value | Sub-score |
-|---|---|---|
-| Max mean piston speed | {rel['SpMax']:.1f} m/s (100 at ≤ 20, 0 at 27) | {f['pistonSpeed']:.0f} |
-| Max peak cylinder pressure | {rel['PmaxBar']:.0f} bar (100 at ≤ 85, 0 at 115) | {f['peakPressure']:.0f} |
-| Rev limit vs valve float | {inp['maxRPM']} vs {rel['Nfloat']:.0f} rpm | {f['valveFloat']:.0f} |
+            with st.container(border=True):
+                st.markdown(T.panel_title("Reliability"), unsafe_allow_html=True)
+                f = rel["factors"]
+                st.markdown(T.meter(f"Piston speed · {rel['SpMax']:.1f} m/s", f["pistonSpeed"], None, T.GREEN)
+                            + T.meter(f"Peak pressure · {rel['PmaxBar']:.0f} bar", f["peakPressure"], None, T.GREEN)
+                            + T.meter(f"Valve float · limit {rel['Nfloat']:.0f} rpm", f["valveFloat"], None, T.GREEN),
+                            unsafe_allow_html=True)
+                st.markdown("".join(T.warn(w) for w in rel["warnings"]) if rel["warnings"] else T.okbox("No limits exceeded."),
+                            unsafe_allow_html=True)
 
-Reliability = 0.5 × mean + 0.5 × lowest sub-score = **{rel['total']:.0f}**
-""")
+        with st.container(border=True):
+            st.markdown(T.panel_title("Efficiency and breathing"), unsafe_allow_html=True)
+            f2 = go.Figure()
+            f2.add_trace(go.Scatter(x=d["rpm"], y=100 * d["etaBrake"], name="Brake thermal efficiency (%)", line=dict(color=G.BLUE, width=3, shape="spline"),
+                                    fill="tozeroy", fillcolor="rgba(90,169,255,0.08)"))
+            f2.add_trace(go.Scatter(x=d["rpm"], y=100 * d["VE"], name="Volumetric efficiency (%)", line=dict(color=G.ORANGE, width=3, shape="spline")))
+            f2.update_layout(height=320, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.1),
+                             xaxis_title="Engine speed (rpm)", yaxis_title="%")
+            chart(f2, "eff")
 
 # ======================================================================
 # COMPARE RUNS
@@ -547,3 +582,6 @@ with tabs[6]:
         o = v["otto"]
         st.markdown(f"Otto efficiency at r_c = {S.rc:.1f}: theory **{100 * o['theory']:.1f} %**, model with losses off "
                     f"**{100 * o['model']:.1f} %**, full model **{100 * o['real']:.1f} %**.")
+
+st.markdown('<div class="footer">Shelby V8 Dyno Lab · Ricardo Laborin · AME 310 Engineering Thermodynamics · USC Viterbi</div>',
+            unsafe_allow_html=True)
