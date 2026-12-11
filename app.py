@@ -12,7 +12,11 @@ import graphics as G
 st.set_page_config(page_title="Shelby V8 Dyno Lab", page_icon="🏁", layout="wide")
 IN = 0.0254                                                    # [m/in]
 HERE = os.path.dirname(os.path.abspath(__file__))
-dnd_engine = components.declare_component("dnd_engine", path=os.path.join(HERE, "dnd_engine"))
+DND_DIR = os.path.join(HERE, "dnd_engine")                     # drag-and-drop picker: folder dnd_engine/ next to app.py
+try:
+    dnd_engine = components.declare_component("dnd_engine", path=DND_DIR) if os.path.isfile(os.path.join(DND_DIR, "index.html")) else None
+except Exception:
+    dnd_engine = None
 
 
 def chart(fig, key, modebar=True):
@@ -288,7 +292,18 @@ with tabs[2]:
     with mid:
         st.markdown("**1–2. Drag an engine and a camshaft onto the engine** (orange = part being edited)")
         svg = G.figure_to_svg(G.v8_front_figure(g, Di, De, S.rc, c, S.hl, height=520))
-        ev = dnd_engine(svg=svg, engines=DISP_TILES, cams=CAM_TILES, disp=S.disp, cam=S.cam, key="dnd", default=None)
+        if dnd_engine is None:                                  # fallback if the component folder is missing
+            st.warning("Drag-and-drop is unavailable (the dnd_engine folder is missing), so use the buttons below.")
+            st.markdown(svg, unsafe_allow_html=True)
+            d_new = st.radio("Engine", [1, 2, 3], index=S.disp - 1, format_func=lambda i: DISP_TILES[i - 1]["label"], horizontal=True)
+            c_new = st.radio("Camshaft", [1, 2, 3], index=S.cam - 1, format_func=lambda i: CAM_TILES[i - 1]["label"], horizontal=True)
+            ev = None
+            if d_new != S.disp:
+                ev = {"kind": "disp", "id": d_new, "nonce": f"r{d_new}{c_new}"}
+            elif c_new != S.cam:
+                ev = {"kind": "cam", "id": c_new, "nonce": f"r{d_new}{c_new}"}
+        else:
+            ev = dnd_engine(svg=svg, engines=DISP_TILES, cams=CAM_TILES, disp=S.disp, cam=S.cam, key="dnd", default=None)
         if ev and ev.get("nonce") != S.last_nonce:
             S.last_nonce = ev["nonce"]
             if ev["kind"] == "disp":
