@@ -1,3 +1,4 @@
+
 """Shelby V8 Dyno Lab - Plotly drawings. All geometry is built from the real engine dimensions [mm]."""
 import numpy as np
 import plotly.graph_objects as go
@@ -8,11 +9,13 @@ import engine_model as E
 # ======================================================================
 # THEME AND COLOURS
 # ======================================================================
-BG, PANEL, FG, GRID = "#262626", "#171717", "#EDEDED", "#3A3A3A"
+BG, PANEL, FG, GRID = "#141414", "#0E0E0E", "#EDEDED", "#2E2E2E"
+NUMFONT = "Orbitron, Rajdhani, Arial"
+TXTFONT = "Rajdhani, Arial"
 BLUE, ORANGE, GREEN = "#5AA9FF", "#F28C28", "#3CB371"
 NAVY = BLUE
 pio.templates["dynolab"] = go.layout.Template(layout=dict(
-    paper_bgcolor=BG, plot_bgcolor=PANEL, font=dict(color=FG),
+    paper_bgcolor=BG, plot_bgcolor=PANEL, font=dict(color=FG, family=TXTFONT, size=13),
     xaxis=dict(gridcolor=GRID, zerolinecolor=GRID, linecolor="#555"),
     yaxis=dict(gridcolor=GRID, zerolinecolor=GRID, linecolor="#555"),
     legend=dict(bgcolor="rgba(0,0,0,0)")))
@@ -278,6 +281,7 @@ class V8Geom:
         self.xs = (np.arange(1, 5) - 2.5) * self.bs
         self.xL = 2 * self.bs + 0.6 * self.B
         self.R = self.a + 0.42 * self.B
+        self.zWP = 0.62 * (self.L + self.a)
 
     def bank(self, side):
         ph = np.radians(side * 45)
@@ -309,6 +313,54 @@ class V8Geom:
         return out
 
 
+MAT = {"paint": dict(ambient=0.42, diffuse=0.75, specular=0.75, roughness=0.32, fresnel=0.35),
+       "chrome": dict(ambient=0.32, diffuse=0.45, specular=1.9, roughness=0.05, fresnel=1.6),
+       "alu": dict(ambient=0.48, diffuse=0.7, specular=1.0, roughness=0.22, fresnel=0.5),
+       "metal": dict(ambient=0.42, diffuse=0.75, specular=1.1, roughness=0.2, fresnel=0.6),
+       "rubber": dict(ambient=0.4, diffuse=0.6, specular=0.1, roughness=0.9, fresnel=0.1)}
+LIGHTPOS = dict(x=-30000, y=-50000, z=80000)
+
+
+def _mat(tr, m):
+    tr.update(lighting=MAT[m], lightposition=LIGHTPOS)
+    return tr
+
+
+def _hull2(P):
+    """Convex hull of 2D points (monotone chain), closed."""
+    P = sorted(map(tuple, P))
+    cross = lambda o, a, b: (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, up = [], []
+    for p in P:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], p) <= 0:
+            lo.pop()
+        lo.append(p)
+    for p in reversed(P):
+        while len(up) >= 2 and cross(up[-2], up[-1], p) <= 0:
+            up.pop()
+        up.append(p)
+    h = lo[:-1] + up[:-1]
+    return h + [h[0]]
+
+
+def _fan_mesh(G, theta):
+    """Four fan blades turning about the x axis at the front of the engine."""
+    B, xF, zF = G.B, -G.xL - 0.62 * G.B, G.zWP
+    Vs = []
+    for k in range(4):
+        ang = np.radians(theta + 90 * k)
+        er, et = np.array([0, np.sin(ang), np.cos(ang)]), np.array([0, np.cos(ang), -np.sin(ang)])
+        T = lambda x, u, w, er=er, et=et: np.array([xF + x, 0, zF]) + u * et + w * er
+        Vs.append(_box_verts(T, [-0.03 * B, 0.03 * B], [-0.15 * B, 0.15 * B], [0.15 * B, 0.95 * B]))
+    return _merge(Vs, (_BOX_I, _BOX_J, _BOX_K))
+
+
+def _damper_mark(G, theta):
+    B, x = G.B, -G.xL - 0.26 * G.B
+    tr = np.radians(theta)
+    return [[[x, 0, 0], [x, 0.62 * B * np.sin(tr), 0.62 * B * np.cos(tr)]]]
+
+
 def _engine_parts(G, hl="", theta=0.0, xray=False):
     """List of parts: dict(name, trace, ex = explode direction [mm], moving key or None)."""
     B, a, L, xL, R = G.B, G.a, G.L, G.xL, G.R
@@ -319,50 +371,133 @@ def _engine_parts(G, hl="", theta=0.0, xray=False):
     op_block = 0.08 if xray else 0.3
     I3 = lambda x, y, z: np.array([x, y, z])
     P = []
-    add = lambda name, tr, ex=(0, 0, 0), mv=None: P.append(dict(name=name, trace=tr, ex=np.array(ex, float), mv=mv))
 
+    def add(name, tr, ex=(0, 0, 0), mv=None, m=None):
+        if m and isinstance(tr, go.Mesh3d):
+            _mat(tr, m)
+        P.append(dict(name=name, trace=tr, ex=np.array(ex, float), mv=mv))
+
+    def line3(name, segs, color, width, ex, mv=None, mode="lines", **kw):
+        x, y, z = _lines(segs)
+        add(name, go.Scatter3d(x=x, y=y, z=z, mode=mode, name=name, hoverinfo="name", showlegend=False,
+                               line=dict(color=color, width=width), **kw), ex, mv)
+
+    zV = 0.95 * (L + a)
+    zTop = (H + hc + Hh) * np.cos(np.radians(45)) + (B / 2 + tw) * np.sin(np.radians(45))
+    wI = (H + hc + 0.5 * Hh) * np.sin(np.radians(45)) - (B / 2 + tw) * np.cos(np.radians(45))
+    zWP = G.zWP
+    xBelt = -xL - 0.16 * B
+
+    # ---------------- bottom end ----------------
     add("Crankshaft", _cyl_mesh(_cyl_verts([-xL, 0, 0], [1, 0, 0], 0.16 * B, 2 * xL), col(COL["dark"], ("rpm", "disp")), name="Crankshaft"),
-        (0, 0, -1.3 * B))
-    add("Damper pulley", _cyl_mesh(_cyl_verts([-xL - 0.25 * B, 0, 0], [1, 0, 0], 0.65 * B, 0.18 * B), col("#BFBFC7", ("rpm",)), name="Damper pulley"),
-        (-1.4 * B, 0, -1.3 * B))
+        (0, 0, -1.3 * B), m="metal")
+    add("Damper pulley", _cyl_mesh(_cyl_verts([-xL - 0.25 * B, 0, 0], [1, 0, 0], 0.65 * B, 0.18 * B), col("#BFC3CB", ("rpm",)), name="Damper pulley"),
+        (-1.4 * B, 0, -1.3 * B), m="chrome")
     add("Oil pan", _box_mesh(_box_verts(I3, [-xL + 0.2 * B, xL - 0.2 * B], [-0.9 * R, 0.9 * R], [-1.45 * R, -0.15 * R]), COL["paint"], name="Oil pan"),
-        (0, 0, -3.0 * B))
+        (0, 0, -3.0 * B), m="paint")
     add("Engine block", _box_mesh(_box_verts(I3, [-xL + 0.3 * B, xL - 0.3 * B], [-1.05 * R, 1.05 * R], [-0.15 * R, 0.55 * (L + a)]),
-                                  col(COL["paint"], ("disp",)), op_block + 0.12, "Engine block"))
-    add("Camshaft", _cyl_mesh(_cyl_verts([-xL, 0, 0.95 * (L + a)], [1, 0, 0], 0.12 * B + cam["lift"] * 6, 2 * xL), col(COL["cam"], ("cam",)), name="Camshaft"),
-        (-4.8 * B, 0, 1.0 * B))
-    hx, hy, hz = [], [], []
+                                  col(COL["paint"], ("disp",)), op_block + 0.12, "Engine block"), m="paint")
+    add("Camshaft", _cyl_mesh(_cyl_verts([-xL, 0, zV], [1, 0, 0], 0.12 * B + cam["lift"] * 6, 2 * xL), col(COL["cam"], ("cam",)), name="Camshaft"),
+        (-4.8 * B, 0, 1.0 * B), m="metal")
+    add("Bell housing", _cyl_mesh(_cyl_verts([xL - 0.3 * B, 0, 0.1 * R], [1, 0, 0], 1.05 * R, 0.55 * B, n=36), "#8E959F", name="Bell housing"),
+        (3.8 * B, 0, 0), m="alu")
+    add("Oil filter", _cyl_mesh(_cyl_verts([-0.25 * xL, -0.95 * R, 0.05 * R], [0, -1, 0], 0.3 * B, 0.6 * B), "#2457A6", name="Oil filter"),
+        (0, -2.4 * B, -0.8 * B), m="paint")
+    add("Starter", _cyl_mesh(_cyl_verts([0.45 * xL, 0.98 * R, -0.25 * R], [1, 0, 0], 0.28 * B, 0.9 * B), "#3A3D44", name="Starter"),
+        (0, 2.6 * B, -1.2 * B), m="metal")
+
+    # ---------------- front accessories ----------------
+    add("Water pump", _cyl_mesh(_cyl_verts([-xL + 0.05 * B, 0, zWP], [-1, 0, 0], 0.34 * B, 0.16 * B), "#9AA1AA", name="Water pump"),
+        (-3.0 * B, 0, 0.9 * B), m="alu")
+    add("Water pump", _cyl_mesh(_cyl_verts([xBelt + 0.05 * B, 0, zWP], [-1, 0, 0], 0.42 * B, 0.1 * B), "#BFC3CB", name="Water pump pulley"),
+        (-3.0 * B, 0, 0.9 * B), m="chrome")
+    add("Fan", _cyl_mesh(_cyl_verts([xBelt - 0.05 * B, 0, zWP], [-1, 0, 0], 0.18 * B, 0.45 * B), "#2E3035", name="Fan clutch"),
+        (-4.6 * B, 0, 1.5 * B), m="metal")
+    V, F = _fan_mesh(G, theta)
+    add("Fan", go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=F[0], j=F[1], k=F[2], color=col("#3A3D44", ("rpm",)), name="Fan",
+                         hoverinfo="name", showscale=False, flatshading=True), (-4.6 * B, 0, 1.5 * B), "fan", m="metal")
+    ya, za = -0.78 * R, 0.78 * (L + a)
+    add("Alternator", _cyl_mesh(_cyl_verts([-xL + 0.55 * B, ya, za], [-1, 0, 0], 0.4 * B, 0.65 * B, n=32), "#C9CDD4", name="Alternator"),
+        (-2.6 * B, -2.4 * B, 0.4 * B), m="alu")
+    add("Alternator", _cyl_mesh(_cyl_verts([xBelt + 0.05 * B, ya, za], [-1, 0, 0], 0.18 * B, 0.1 * B), "#7D828A", name="Alternator pulley"),
+        (-2.6 * B, -2.4 * B, 0.4 * B), m="metal")
+    t = np.linspace(0, 2 * np.pi, 40, endpoint=False)
+    pts = [(yc + r_ * np.cos(q), zc + r_ * np.sin(q)) for (yc, zc, r_) in ((0, 0, 0.66 * B), (0, zWP, 0.43 * B), (ya, za, 0.19 * B)) for q in t]
+    hull = _hull2(pts)
+    line3("Drive belt", [[[xBelt, y_, z_] for y_, z_ in hull]], "#141414", 7, (-2.2 * B, 0, 0.3 * B))
+    line3("Damper pulley", _damper_mark(G, theta), "#FFD166", 4, (-1.4 * B, 0, -1.3 * B), mv="mark")
+
+    # ---------------- heads, covers, plugs, headers ----------------
+    plugs_tip = []
     for side in (-1, 1):
         ew, eu, T = G.bank(side)
         add("Engine block", _box_mesh(_box_verts(T, [-xL + 0.3 * B, xL - 0.3 * B], [-B / 2 - tw, B / 2 + tw], [(L - a) * 0.8, H + hc]),
-                                      col(COL["paint"], ("disp",)), op_block, "Cylinder bank"))
+                                      col(COL["paint"], ("disp",)), op_block, "Cylinder bank"), m="paint")
         add("Cylinder head", _box_mesh(_box_verts(T, [-xL + 0.3 * B, xL - 0.3 * B], [-B / 2 - tw, B / 2 + tw], [H + hc, H + hc + Hh]),
-                                       col(COL["head"], ("cr", "intake", "exhaust")), 0.3 if xray else 1.0, "Cylinder head"), 3.2 * B * ew)
-        add("Valve cover", _box_mesh(_box_verts(T, [-xL + 0.4 * B, xL - 0.4 * B], [-B / 2, B / 2], [H + hc + Hh, H + hc + Hh + 0.3 * B]),
-                                     col(COL["paint"], ("cam", "rpm")), 0.25 if xray else 1.0, "Valve cover"), 5.0 * B * ew)
+                                       col("#8C939E", ("cr", "intake", "exhaust")), 0.3 if xray else 1.0, "Cylinder head"), 3.2 * B * ew, m="alu")
+        wC0, wC1 = H + hc + Hh, H + hc + Hh + 0.3 * B
+        add("Valve cover", _box_mesh(_box_verts(T, [-xL + 0.4 * B, xL - 0.4 * B], [-B / 2, B / 2], [wC0, wC1]),
+                                     col("#B9BFC8", ("cam", "rpm")), 0.25 if xray else 1.0, "Valve cover"), 5.0 * B * ew, m="chrome")
+        ribs = [[T(-xL + 0.7 * B, u, wC1 + 1), T(xL - 0.7 * B, u, wC1 + 1)] for u in np.linspace(-0.32 * B, 0.32 * B, 6)]
+        line3("Valve cover", ribs, "#E6E9EE", 3, 5.0 * B * ew)
+        bolts = [[T(x_, u, wC1 + 1)] for x_ in np.linspace(-xL + 0.55 * B, xL - 0.55 * B, 5) for u in (-0.44 * B, 0.44 * B)]
+        x_, y_, z_ = _lines(bolts)
+        add("Valve cover", go.Scatter3d(x=x_, y=y_, z=z_, mode="markers", marker=dict(size=3, color="#F2F2F2"), name="Valve cover bolts",
+                                        hoverinfo="name", showlegend=False), 5.0 * B * ew)
+        Vs = []
+        for k in range(4):
+            p0 = T(G.xs[k] + 0.25 * B, side * (B / 2 + tw), H + hc + 0.55 * Hh)
+            Vs.append(_cyl_verts(p0, side * eu, 0.07 * B, 0.32 * B, n=12))
+            plugs_tip.append((side, p0 + side * eu * 0.32 * B))
+        V, F = _merge(Vs, _ring_faces(12))
+        add("Spark plugs", go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=F[0], j=F[1], k=F[2], color="#EDEDED", name="Spark plugs",
+                                     hoverinfo="name", showscale=False), 3.2 * B * ew + side * eu * 0.8 * B, m="alu")
+        # exhaust headers: 4 primaries into one collector per bank
+        Pc = np.array([0.1 * xL, side * (R + 0.75 * B), -0.55 * R])
         segs = []
         for k in range(4):
             q0 = T(G.xs[k], side * (B / 2 + tw), H + hc + 0.3 * Hh)
-            segs.append([q0, q0 + [0, side * 0.4 * B, 0], q0 + [0, side * 0.7 * B, -0.8 * B],
-                         [q0[0] + 0.3 * B, q0[1] + side * 0.7 * B, -0.6 * R]])
-        x, y, z = _lines(segs)
-        add("Exhaust header", go.Scatter3d(x=x, y=y, z=z, mode="lines", name="Exhaust header", hoverinfo="name", showlegend=False,
-                                           line=dict(color=col(COL["exhaust"], ("exhaust",)), width=max(6, G.De / 5))),
-            3.2 * B * ew + side * np.array([0, 2.2 * B, 0]))
-    zTop = (H + hc + Hh) * np.cos(np.radians(45)) + (B / 2 + tw) * np.sin(np.radians(45))
-    wI = (H + hc + 0.5 * Hh) * np.sin(np.radians(45)) - (B / 2 + tw) * np.cos(np.radians(45))
-    add("Intake manifold", _box_mesh(_box_verts(I3, [-xL + 0.5 * B, xL - 0.5 * B], [-wI, wI], [0.95 * (L + a) + 0.2 * B, zTop + 0.25 * B]),
-                                     col(COL["intake"], ("intake",)), 0.3 if xray else 1.0, "Intake manifold"), (0, 0, 4.5 * B))
-    add("Carburetor", _box_mesh(_box_verts(I3, [-0.35 * B, 0.35 * B], [-0.35 * B, 0.35 * B], [zTop + 0.25 * B, zTop + 0.6 * B]),
-                                col(COL["dark"], ("intake",)), name="Carburetor"), (0, 0, 6.0 * B))
-    add("Air cleaner", _cyl_mesh(_cyl_verts([0, 0, zTop + 0.6 * B], [0, 0, 1], 0.9 * B, 0.25 * B), "#CCCCD1", name="Air cleaner"), (0, 0, 7.4 * B))
+            out = np.array([0, side, 0])
+            segs.append([q0, q0 + 0.35 * B * out, q0 + 0.65 * B * out + [0, 0, -0.7 * B],
+                         0.5 * (q0 + 0.65 * B * out + [0, 0, -0.7 * B]) + 0.5 * Pc, Pc])
+        hex_ = 3.2 * B * ew + side * np.array([0, 2.2 * B, 0])
+        line3("Exhaust header", segs, col("#D9772E", ("exhaust",)), max(8, G.De / 4), hex_)
+        add("Exhaust header", _cyl_mesh(_cyl_verts(Pc, [1, 0, 0], 0.24 * B, 0.85 * xL + 0.6 * B), col("#B5652A", ("exhaust",)),
+                                        name="Header collector"), hex_, m="metal")
+        # intake runners (blue) from the manifold to the inner ports
+        run = [[np.array([G.xs[k], -side * 0.55 * wI, zTop - 0.05 * B]), T(G.xs[k], -side * (B / 2 + tw), H + hc + 0.55 * Hh)] for k in range(4)]
+        line3("Intake manifold", run, col("#3F78C8", ("intake",)), 14, (0, 0, 4.5 * B))
 
+    # ---------------- top of engine ----------------
+    add("Intake manifold", _box_mesh(_box_verts(I3, [-xL + 0.5 * B, xL - 0.5 * B], [-wI, wI], [zV + 0.2 * B, zTop + 0.25 * B]),
+                                     col(COL["intake"], ("intake",)), 0.3 if xray else 1.0, "Intake manifold"), (0, 0, 4.5 * B), m="alu")
+    add("Carburetor", _box_mesh(_box_verts(I3, [-0.38 * B, 0.38 * B], [-0.38 * B, 0.38 * B], [zTop + 0.25 * B, zTop + 0.62 * B]),
+                                col("#4A4E57", ("intake",)), name="Carburetor"), (0, 0, 6.0 * B), m="metal")
+    add("Air cleaner", _cyl_mesh(_cyl_verts([0, 0, zTop + 0.62 * B], [0, 0, 1], 0.95 * B, 0.28 * B, n=48), "#D6DAE0", name="Air cleaner"),
+        (0, 0, 7.4 * B), m="chrome")
+    add("Air cleaner", _cyl_mesh(_cyl_verts([0, 0, zTop + 0.9 * B], [0, 0, 1], 0.12 * B, 0.08 * B, n=6), "#F2F2F2", name="Wing nut"),
+        (0, 0, 7.4 * B), m="chrome")
+    xD = xL - 0.45 * B
+    add("Distributor", _cyl_mesh(_cyl_verts([xD, 0, zV], [0, 0, 1], 0.17 * B, zTop + 0.2 * B - zV), "#7D828A", name="Distributor"),
+        (2.2 * B, 0, 4.2 * B), m="metal")
+    zC = zTop + 0.2 * B
+    add("Distributor", _cyl_mesh(_cyl_verts([xD, 0, zC], [0, 0, 1], 0.3 * B, 0.28 * B), "#1B1B1E", name="Distributor cap"),
+        (2.2 * B, 0, 4.2 * B), m="rubber")
+    wires = []
+    for i, (side, tip) in enumerate(plugs_tip):
+        q = np.radians(45 * i)
+        c0 = np.array([xD + 0.22 * B * np.cos(q), 0.22 * B * np.sin(q), zC + 0.28 * B])
+        mid = 0.5 * (c0 + tip) + [0, 0, 0.9 * B]
+        wires.append([c0, mid, tip])
+    line3("Spark plug wires", wires, "#C62828", 4, (2.2 * B, 0, 4.2 * B))
+
+    # ---------------- moving internals ----------------
     mv = G.moving(theta)
     for side in (-1, 1):
         ew, _, _ = G.bank(side)
         V, F = mv[f"pistons{side}"]
         add("Pistons", go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=F[0], j=F[1], k=F[2], color=col(COL["piston"], ("disp", "cr")),
-                                 name="Pistons", hoverinfo="name", showscale=False, lighting=_LIGHT), 1.7 * B * ew, f"pistons{side}")
+                                 name="Pistons", hoverinfo="name", showscale=False), 1.7 * B * ew, f"pistons{side}", m="alu")
         x, y, z = _lines(mv[f"rods{side}"])
         add("Connecting rods", go.Scatter3d(x=x, y=y, z=z, mode="lines", name="Connecting rods", hoverinfo="name", showlegend=False,
                                             line=dict(color=col(COL["steel"], ("disp", "rpm")), width=7)), 1.7 * B * ew, f"rods{side}")
@@ -372,24 +507,28 @@ def _engine_parts(G, hl="", theta=0.0, xray=False):
     return P
 
 
-def _moving_update(G, theta, explode=0.0):
-    """Frame data for the moving engine traces, same order as the 'mv' parts of _engine_parts."""
+def _moving_update(G, theta):
+    """Frame data for every moving engine trace, keyed like the parts' 'mv' field."""
     mv = G.moving(theta)
-    data = []
+    out = {}
     for side in (-1, 1):
         V, _ = mv[f"pistons{side}"]
-        data.append(dict(type="mesh3d", x=V[:, 0], y=V[:, 1], z=V[:, 2]))
+        out[f"pistons{side}"] = dict(type="mesh3d", x=V[:, 0], y=V[:, 1], z=V[:, 2])
         x, y, z = _lines(mv[f"rods{side}"])
-        data.append(dict(type="scatter3d", x=x, y=y, z=z))
+        out[f"rods{side}"] = dict(type="scatter3d", x=x, y=y, z=z)
     x, y, z = _lines(mv["throws"])
-    data.append(dict(type="scatter3d", x=x, y=y, z=z))
-    return data
+    out["throws"] = dict(type="scatter3d", x=x, y=y, z=z)
+    V, _ = _fan_mesh(G, theta)
+    out["fan"] = dict(type="mesh3d", x=V[:, 0], y=V[:, 1], z=V[:, 2])
+    x, y, z = _lines(_damper_mark(G, theta))
+    out["mark"] = dict(type="scatter3d", x=x, y=y, z=z)
+    return out
 
 
 def engine_3d_figure(g, Di, De, rc, cam, hl="", height=520, theta=30.0):
     G = V8Geom(g, Di, De, rc, cam)
     fig = go.Figure([p["trace"] for p in _engine_parts(G, hl, theta)])
-    fig.update_layout(height=height, margin=dict(l=0, r=0, t=0, b=0), scene=_scene(eye=(1.7, -1.6, 0.9)),
+    fig.update_layout(height=height, margin=dict(l=0, r=0, t=0, b=0), scene=_scene(eye=(-1.25, -1.3, 0.6)),
                       paper_bgcolor=PANEL, showlegend=False)
     return fig
 
@@ -422,72 +561,123 @@ def exploded_figure(g, Di, De, rc, cam, explode=1.0, height=680):
 # ======================================================================
 # DYNO & SCORE: MOVING ENGINE + DYNO CURVES
 # ======================================================================
-def dyno_engine_figure(g, Di, De, rc, cam, d, sub=5, height=560):
-    """Left: x-ray V8 whose crank, rods and pistons turn. Right: power and torque traced out in step with the engine."""
+def _gauge(value, lo, hi, title, color, suffix="", steps=None, threshold=None, tick=None, ticktext=None, fmt=",.0f"):
+    g = dict(axis=dict(range=[lo, hi], tickcolor="#777", tickfont=dict(size=10, color="#AAA"), tickwidth=1),
+             bar=dict(color=color, thickness=0.32), bgcolor="#101010", borderwidth=1, bordercolor="#3A3A3A",
+             steps=steps or [])
+    if tick is not None:
+        g["axis"].update(tickvals=tick, ticktext=ticktext)
+    if threshold is not None:
+        g["threshold"] = dict(line=dict(color="#FFFFFF", width=3), thickness=0.85, value=threshold)
+    return go.Indicator(mode="gauge+number", value=value, gauge=g,
+                        number=dict(suffix=suffix, valueformat=fmt, font=dict(family=NUMFONT, size=26, color=FG)),
+                        title=dict(text=title, font=dict(family=NUMFONT, size=12, color="#BBBBBB")))
+
+
+def dyno_engine_figure(g, Di, De, rc, cam, d, max_rpm, sub=5, height=720):
+    """Race-dashboard dyno: x-ray V8 turning over (left), power/torque traced out (top right),
+    live tachometer, power and torque gauges (bottom right), all driven by the same animation frames."""
     G = V8Geom(g, Di, De, rc, cam)
     rpm, hp, tq = np.asarray(d["rpm"], float), np.asarray(d["hp"]), np.asarray(d["lbft"])
-    fig = make_subplots(rows=1, cols=2, column_widths=[0.5, 0.5], horizontal_spacing=0.07,
-                        specs=[[{"type": "scene"}, {"secondary_y": True}]])
+    fig = make_subplots(rows=2, cols=4, column_widths=[0.42, 0.195, 0.195, 0.19], row_heights=[0.6, 0.4],
+                        horizontal_spacing=0.03, vertical_spacing=0.12,
+                        specs=[[{"type": "scene", "rowspan": 2}, {"secondary_y": True, "colspan": 3}, None, None],
+                               [None, {"type": "indicator"}, {"type": "indicator"}, {"type": "indicator"}]])
     parts = _engine_parts(G, "", 0.0, xray=True)
-    mv_idx = []
+    mv_keys, mv_idx = [], []
     for p in parts:
         fig.add_trace(p["trace"], row=1, col=1)
         if p["mv"]:
-            mv_idx.append(len(fig.data) - 1)
+            mv_keys.append(p["mv"]); mv_idx.append(len(fig.data) - 1)
     fig.add_trace(go.Scatter(x=rpm, y=hp, mode="lines", line=dict(color=BLUE, width=1, dash="dot"), opacity=0.35,
                              hoverinfo="skip", showlegend=False), row=1, col=2, secondary_y=False)
     fig.add_trace(go.Scatter(x=rpm, y=tq, mode="lines", line=dict(color=ORANGE, width=1, dash="dot"), opacity=0.35,
                              hoverinfo="skip", showlegend=False), row=1, col=2, secondary_y=True)
-    fig.add_trace(go.Scatter(x=list(rpm) + [None], y=list(hp) + [None], mode="lines+markers", name="Brake power (hp)", line=dict(color=BLUE, width=3)),
-                  row=1, col=2, secondary_y=False)
-    fig.add_trace(go.Scatter(x=list(rpm) + [None], y=list(tq) + [None], mode="lines+markers", name="Brake torque (lb-ft)", line=dict(color=ORANGE, width=3)),
-                  row=1, col=2, secondary_y=True)
+    full = lambda arr: list(arr) + [None]
+    fig.add_trace(go.Scatter(x=full(rpm), y=full(hp), mode="lines+markers", name="Power (hp)", line=dict(color=BLUE, width=3, shape="spline"),
+                             marker=dict(size=5), fill="tozeroy", fillcolor="rgba(90,169,255,0.10)"), row=1, col=2, secondary_y=False)
+    fig.add_trace(go.Scatter(x=full(rpm), y=full(tq), mode="lines+markers", name="Torque (lb-ft)", line=dict(color=ORANGE, width=3, shape="spline"),
+                             marker=dict(size=5)), row=1, col=2, secondary_y=True)
     i_hp, i_tq = len(fig.data) - 2, len(fig.data) - 1
-    fig.add_trace(go.Scatter(x=[rpm[-1]], y=[hp[-1]], mode="markers", marker=dict(color="white", size=11, line=dict(color=BLUE, width=2)),
+    fig.add_trace(go.Scatter(x=[rpm[-1]], y=[hp[-1]], mode="markers", marker=dict(color="white", size=12, line=dict(color=BLUE, width=3)),
                              showlegend=False, hoverinfo="skip"), row=1, col=2, secondary_y=False)
-    fig.add_trace(go.Scatter(x=[rpm[-1]], y=[tq[-1]], mode="markers", marker=dict(color="white", size=11, line=dict(color=ORANGE, width=2)),
+    fig.add_trace(go.Scatter(x=[rpm[-1]], y=[tq[-1]], mode="markers", marker=dict(color="white", size=12, line=dict(color=ORANGE, width=3)),
                              showlegend=False, hoverinfo="skip"), row=1, col=2, secondary_y=True)
     i_m1, i_m2 = len(fig.data) - 2, len(fig.data) - 1
+
+    top = 8000
+    Nf = cam["Nfloat"]
+    fig.add_trace(_gauge(rpm[-1], 0, top, "TACHOMETER  rpm", ORANGE, tick=list(range(0, top + 1, 1000)),
+                         ticktext=[str(k) for k in range(0, 9)],
+                         steps=[dict(range=[0, Nf], color="#1A1A1A"), dict(range=[Nf, top], color="#5A1414")], threshold=max_rpm),
+                  row=2, col=2)
+    hmax = max(600.0, float(np.ceil(hp.max() * 1.15 / 50) * 50))
+    tmax = max(600.0, float(np.ceil(tq.max() * 1.15 / 50) * 50))
+    fig.add_trace(_gauge(hp[-1], 0, hmax, "POWER  hp", BLUE, threshold=float(hp.max())), row=2, col=3)
+    fig.add_trace(_gauge(tq[-1], 0, tmax, "TORQUE  lb-ft", ORANGE, threshold=float(tq.max())), row=2, col=4)
+    i_g = [len(fig.data) - 3, len(fig.data) - 2, len(fig.data) - 1]
 
     frames = []
     theta = 0.0
     n = len(rpm)
+    trace_ids = mv_idx + [i_hp, i_tq, i_m1, i_m2] + i_g
     for i in range(n - 1):
-        for s in range(sub):
-            f = s / sub
+        for s_ in range(sub):
+            f = s_ / sub
             r = rpm[i] + f * (rpm[i + 1] - rpm[i])
             h = hp[i] + f * (hp[i + 1] - hp[i])
             t = tq[i] + f * (tq[i + 1] - tq[i])
-            theta = (theta + 20 + 50 * r / rpm[-1]) % 720                    # visual crank step grows with rpm
-            data = _moving_update(G, theta)
-            pad = [None] * (n - i - 1)                                       # fixed length keeps Plotly redrawing the line
+            theta = (theta + 20 + 50 * r / rpm[-1]) % 720
+            upd = _moving_update(G, theta)
+            data = [upd[k] for k in mv_keys]
+            pad = [None] * (n - i - 1)
             xs, hs, ts = list(rpm[:i + 1]) + [r] + pad, list(hp[:i + 1]) + [h] + pad, list(tq[:i + 1]) + [t] + pad
             data += [dict(type="scatter", x=xs, y=hs), dict(type="scatter", x=xs, y=ts),
-                     dict(type="scatter", x=[r], y=[h]), dict(type="scatter", x=[r], y=[t])]
-            frames.append(go.Frame(data=data, traces=mv_idx + [i_hp, i_tq, i_m1, i_m2], name=f"f{len(frames)}",
-                                   layout=dict(title_text=f"<b>{r:5.0f} rpm</b>   |   {h:5.0f} hp   |   {t:5.0f} lb-ft")))
-    data = _moving_update(G, theta + 40)
-    data += [dict(type="scatter", x=list(rpm) + [None], y=list(hp) + [None]), dict(type="scatter", x=list(rpm) + [None], y=list(tq) + [None]),
-             dict(type="scatter", x=[rpm[-1]], y=[hp[-1]]), dict(type="scatter", x=[rpm[-1]], y=[tq[-1]])]
-    frames.append(go.Frame(data=data, traces=mv_idx + [i_hp, i_tq, i_m1, i_m2], name="end",
-                           layout=dict(title_text=f"<b>Pull complete</b>   |   peak {d['peakHp']:.0f} hp @ {d['rpmPeakHp']:.0f} rpm"
-                                                  f"   |   peak {d['peakTq']:.0f} lb-ft @ {d['rpmPeakTq']:.0f} rpm")))
+                     dict(type="scatter", x=[r], y=[h]), dict(type="scatter", x=[r], y=[t]),
+                     dict(type="indicator", value=r), dict(type="indicator", value=h), dict(type="indicator", value=t)]
+            frames.append(go.Frame(data=data, traces=trace_ids, name=f"f{len(frames)}",
+                                   layout=dict(title_text=f"<b>DYNO PULL</b>   {r:5.0f} rpm   ·   {h:4.0f} hp   ·   {t:4.0f} lb-ft")))
+    upd = _moving_update(G, theta + 40)
+    data = [upd[k] for k in mv_keys]
+    data += [dict(type="scatter", x=full(rpm), y=full(hp)), dict(type="scatter", x=full(rpm), y=full(tq)),
+             dict(type="scatter", x=[rpm[-1]], y=[hp[-1]]), dict(type="scatter", x=[rpm[-1]], y=[tq[-1]]),
+             dict(type="indicator", value=rpm[-1]), dict(type="indicator", value=float(hp.max())), dict(type="indicator", value=float(tq.max()))]
+    done = (f"<b>PULL COMPLETE</b>   peak {d['peakHp']:.0f} hp @ {d['rpmPeakHp']:.0f} rpm   ·   "
+            f"peak {d['peakTq']:.0f} lb-ft @ {d['rpmPeakTq']:.0f} rpm")
+    frames.append(go.Frame(data=data, traces=trace_ids, name="end", layout=dict(title_text=done)))
     fig.frames = frames
-    run = dict(label="▶  Run dyno pull", method="animate",
+    run = dict(label="▶  RUN DYNO PULL", method="animate",
                args=[[f.name for f in frames], dict(frame=dict(duration=70, redraw=True), transition=dict(duration=0), mode="immediate")])
-    stop = dict(label="❚❚ Pause", method="animate", args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate")])
+    stop = dict(label="❚❚", method="animate", args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate")])
     fig.update_layout(
         height=height, margin=dict(l=10, r=10, t=70, b=10), paper_bgcolor=BG, plot_bgcolor=PANEL,
-        title=dict(text=f"<b>Pull complete</b>   |   peak {d['peakHp']:.0f} hp @ {d['rpmPeakHp']:.0f} rpm   |   "
-                        f"peak {d['peakTq']:.0f} lb-ft @ {d['rpmPeakTq']:.0f} rpm", x=0.01, y=0.97, font=dict(size=15)),
-        scene=_scene(eye=(1.2, -1.15, 0.55)),
-        legend=dict(orientation="h", x=0.47, y=1.06),
-        updatemenus=[dict(type="buttons", direction="left", x=1.0, y=1.13, xanchor="right", yanchor="top",
-                          buttons=[run, stop], showactive=False, bgcolor="#3A3A3A", font=dict(color=FG), bordercolor="#666")])
+        title=dict(text=done, x=0.01, y=0.975, font=dict(size=16, family=NUMFONT)),
+        scene=_scene(eye=(-1.2, -1.25, 0.55)),
+        legend=dict(orientation="h", x=0.44, y=1.04, font=dict(size=12)),
+        updatemenus=[dict(type="buttons", direction="left", x=1.0, y=1.11, xanchor="right", yanchor="top", showactive=False,
+                          buttons=[run, stop], bgcolor="#F28C28", font=dict(color="#111", size=13, family=NUMFONT),
+                          bordercolor="#F28C28", pad=dict(l=10, r=10, t=6, b=6))])
     fig.update_xaxes(title_text="Engine speed (rpm)", range=[rpm[0] - 150, rpm[-1] + 150], row=1, col=2)
     fig.update_yaxes(title_text="Power (hp)", range=[0, hp.max() * 1.15], secondary_y=False, row=1, col=2)
-    fig.update_yaxes(title_text="Torque (lb-ft)", range=[0, tq.max() * 1.15], secondary_y=True, showgrid=False, row=1, col=2)
+    fig.update_yaxes(title_text="Torque (lb-ft)", range=[0, tq.max() * 1.15], dtick=100, secondary_y=True, showgrid=False, row=1, col=2)
     return _axes_dark(fig)
+
+
+def score_gauges(sc, d, rel, targets=None, height=250):
+    """Row of dashboard gauges: overall score plus the four things it is built from."""
+    targets = targets or {}
+    grade_col = {"A": "#3CB371", "B": "#7FC97F", "C": "#F2C14E", "D": "#F28C28", "F": "#E04848"}[sc["grade"]]
+    fig = make_subplots(rows=1, cols=5, specs=[[{"type": "indicator"}] * 5], horizontal_spacing=0.05)
+    band = [dict(range=[0, 40], color="#3A1515"), dict(range=[40, 55], color="#3A2A15"), dict(range=[55, 70], color="#3A3515"),
+            dict(range=[70, 85], color="#1E3320"), dict(range=[85, 100], color="#173A22")]
+    fig.add_trace(_gauge(sc["total"], 0, 100, f"SCORE  ·  GRADE {sc['grade']}", grade_col, steps=band, fmt=".1f"), row=1, col=1)
+    fig.add_trace(_gauge(d["peakHp"], 0, max(600, d["peakHp"] * 1.1), "PEAK POWER  hp", BLUE, threshold=targets.get("hp")), row=1, col=2)
+    fig.add_trace(_gauge(d["peakTq"], 0, max(600, d["peakTq"] * 1.1), "PEAK TORQUE  lb-ft", ORANGE), row=1, col=3)
+    fig.add_trace(_gauge(rel["total"], 0, 100, "RELIABILITY", GREEN, threshold=targets.get("rel"),
+                         steps=[dict(range=[0, 30], color="#3A1515"), dict(range=[30, 80], color="#2A2A2A")]), row=1, col=4)
+    fig.add_trace(_gauge(100 * d["peakBTE"], 20, 40, "BRAKE EFFICIENCY  %", "#C39BD3", fmt=".1f"), row=1, col=5)
+    fig.update_layout(height=height, margin=dict(l=20, r=20, t=40, b=0), paper_bgcolor=BG)
+    return fig
 
 
 # ======================================================================
@@ -924,7 +1114,7 @@ def exploded_anim_figure(g, Di, De, rc, cam, nframes=20, height=680):
         scene=dict(xaxis=dict(visible=False, range=[lo[0], hi[0]]), yaxis=dict(visible=False, range=[lo[1], hi[1]]),
                    zaxis=dict(visible=False, range=[lo[2], hi[2]]), aspectmode="manual",
                    aspectratio=dict(x=span[0] / span.max() * 1.6, y=span[1] / span.max() * 1.6, z=span[2] / span.max() * 1.6),
-                   bgcolor=PANEL, camera=dict(eye=dict(x=1.4, y=-1.4, z=0.5), center=dict(x=0, y=0, z=0.06)), annotations=labels(0.0)),
+                   bgcolor=PANEL, camera=dict(eye=dict(x=-1.45, y=-1.35, z=0.5), center=dict(x=0, y=0, z=0.06)), annotations=labels(0.0)),
         updatemenus=[dict(type="buttons", direction="left", x=0.02, y=0.98, xanchor="left", yanchor="top", showactive=False,
                           bgcolor="#3A3A3A", bordercolor="#888", font=dict(color=FG, size=14), pad=dict(r=8, t=6, l=8, b=6),
                           buttons=[dict(label="💥 Explode", method="animate", args=[names, opts]),
