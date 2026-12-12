@@ -1,4 +1,3 @@
-
 """Shelby V8 Dyno Lab - Plotly drawings. All geometry is built from the real engine dimensions [mm]."""
 import numpy as np
 import plotly.graph_objects as go
@@ -930,61 +929,363 @@ def _stroke(th):
 
 
 # ======================================================================
-# THERMO CYCLE: ANIMATED 3D PISTON + P-V, P-t, T-t, V-t
+# THERMO CYCLE: ANIMATED 3D PISTON + P-V, P-theta, T-theta, V-theta
 # ======================================================================
-def thermo_cycle_figure(g, Di, De, rc, cam, cyc, step=6, height=760):
+SEG_COL = dict(intake=GREEN, comp="#22D3EE", comb="#FF3B30", exp=ORANGE, exh=BLUE)
+SEG_NAME = dict(intake="Intake (0→1)", comp="Compression (1→2)", comb="Ignition / combustion (2→3)",
+                exp="Expansion / power (3→4)", exh="Exhaust (4→1→0)")
+
+
+def _segments(cyc):
+    """Crank-angle limits of the five colour-coded parts of the cycle."""
+    thS, thEnd, thEVO = cyc["thS"], cyc["thS"] + cyc["dur"], cyc["thEVO"]
+    return [("intake", -360, -180), ("comp", -180, thS), ("comb", thS, thEnd), ("exp", thEnd, thEVO), ("exh", thEVO, 360)]
+
+
+def _seg_of(th, cyc):
+    for key, a, b in _segments(cyc):
+        if a <= th <= b:
+            return key
+    return "exh"
+
+
+def _sphere_faces(nu, nv):
+    I, J, K = [], [], []
+    for i in range(nu - 1):
+        for j in range(nv):
+            jn = (j + 1) % nv
+            a, b, c, d = i * nv + j, i * nv + jn, (i + 1) * nv + j, (i + 1) * nv + jn
+            I += [a, b]; J += [b, d]; K += [c, c]
+    return I, J, K
+
+
+_SPH = (12, 20)
+_SPH_F = _sphere_faces(*_SPH)
+
+
+class _Combustion:
+    """Spark plug, ports, flame kernel, embers and port flow for the Thermo Cycle cutaway [mm]."""
+
+    def __init__(self, pg, cyc):
+        B = pg.B
+        self.pg, self.cyc = pg, cyc
+        self.xp = 0.33 * B                                         # spark plug sits between the valves, off the valve plane
+        self.tip = np.array([self.xp, 0.0, pg.yHead - 2.5])
+        self.R = B / 2 - 1.2
+        self.Rmax = 1.15 * np.hypot(B / 2 + self.xp, pg.hc + 0.25 * B)
+        rng = np.random.default_rng(7)
+        d = rng.normal(size=(42, 3)); d[:, 2] = -np.abs(d[:, 2]) * 0.8
+        self.dirs = d / np.linalg.norm(d, axis=1)[:, None]
+        self.dscale = 0.85 + 0.35 * rng.random(42)
+        self.ember_col = rng.choice(["#FFF7C2", "#FFD166", "#FF9F1C", "#FF6B1A"], 42).tolist()
+        self.nflow = 16
+        self.flow_off = rng.uniform(-0.28, 0.28, (self.nflow, 2)) * B
+        self.flow_depth = rng.uniform(0.25, 0.9, self.nflow)
+        self.ports = {}
+        for w, yv, D, sgn in (("I", pg.yI, pg.Di, -1), ("E", pg.yE, pg.De, 1)):
+            p0 = np.array([0.0, yv, pg.yHead + 0.06 * B])
+            dvec = np.array([0.0, 0.85 * sgn, 0.55]); dvec /= np.linalg.norm(dvec)
+            self.ports[w] = (p0, dvec, 0.42 * D, 0.75 * B)
+
+    # ---- geometry helpers ------------------------------------------------
+    def _clip(self, P, ztop_piston):
+        rxy = np.hypot(P[:, 0], P[:, 1])
+        f = np.minimum(1.0, self.R / np.maximum(rxy, 1e-9))
+        P = P.copy()
+        P[:, 0] *= f; P[:, 1] *= f
+        P[:, 2] = np.clip(P[:, 2], ztop_piston + 0.8, self.pg.yHead - 0.4)
+        return P
+
+    def _sphere(self, r, zpist):
+        nu, nv = _SPH
+        u = np.linspace(0, np.pi, nu)
+        v = np.linspace(0, 2 * np.pi, nv, endpoint=False)
+        uu, vv = np.meshgrid(u, v, indexing="ij")
+        P = np.column_stack([np.sin(uu).ravel() * np.cos(vv).ravel(), np.sin(uu).ravel() * np.sin(vv).ravel(),
+                             np.cos(uu).ravel()]) * max(r, 1e-3) + self.tip
+        return self._clip(P, zpist)
+
+    def burn(self, th):
+        xb, _ = E.wiebe(np.array([th]), self.cyc["thS"], self.cyc["dur"])
+        return float(xb[0]) if th >= self.cyc["thS"] else 0.0
+
+    # ---- fixed parts -----------------------------------------------------
+    def fixed(self):
+        pg, B, out = self.pg, self.pg.B, []
+        out.append(_cyl_mesh(_cyl_verts([0, 0, pg.zLin], [0, 0, 1], B / 2 + 0.6, pg.yHead - pg.zLin), "#9FB7CF", 0.10, "Cylinder wall"))
+        x = self.xp
+        out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead + 0.02 * B], [0, 0, 1], 0.085 * B, 0.12 * B, n=6), "#AEB4BD", 1.0,
+                             "Spark plug (hex)", flat=True))
+        out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead + 0.14 * B], [0, 0, 1], 0.05 * B, 0.42 * B), "#F4F1EA", 1.0, "Spark plug insulator"))
+        out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead + 0.56 * B], [0, 0, 1], 0.03 * B, 0.07 * B), "#6E737C", 1.0, "Plug terminal"))
+        out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead - 3.0], [0, 0, 1], 1.4, 0.04 * B + 3.0), "#D0D3D8", 1.0, "Electrode"))
+        for w, col in (("I", "#3F6FB5"), ("E", "#9C4A22")):
+            p0, d, r, L = self.ports[w]
+            out.append(_cyl_mesh(_cyl_verts(p0, d, r, L), col, 0.38, "Intake port" if w == "I" else "Exhaust port"))
+        return out
+
+    # ---- moving parts ----------------------------------------------------
+    def moving(self, th, T, zpist, Li, Le):
+        cyc, pg, B = self.cyc, self.pg, self.pg.B
+        thS, thEnd = cyc["thS"], cyc["thS"] + cyc["dur"]
+        xb = self.burn(th)
+        hide = np.repeat(self.tip[None, :] + [0, 0, 1.0], _SPH[0] * _SPH[1], axis=0)
+        flame_on = thS <= th <= thEnd + 24
+        if flame_on:
+            r = self.Rmax * max(xb, 0.004) ** (1 / 3)
+            fade = np.clip((th - thEnd) / 24, 0, 1)
+            outer = self._sphere(r, zpist)
+            core = self._sphere(0.55 * r * (1 - 0.8 * fade), zpist)
+            oc = "rgb(%d,%d,%d)" % tuple(int(a + (b - a) * fade) for a, b in zip((255, 122, 26), (150, 30, 10)))
+            cc = "rgb(%d,%d,%d)" % tuple(int(a + (b - a) * fade) for a, b in zip((255, 246, 194), (255, 140, 40)))
+        else:
+            outer = core = hide
+            oc, cc = "#FF7A1A", "#FFF6C2"
+        # embers: the "micro explosion" thrown out from the flame front
+        if thS <= th <= thEnd and 0.005 < xb < 0.985:
+            r = self.Rmax * xb ** (1 / 3)
+            E_ = self._clip(self.tip + self.dirs * (r * self.dscale)[:, None], zpist)
+            ex, ey, ez = E_[:, 0].tolist(), E_[:, 1].tolist(), E_[:, 2].tolist()
+        else:
+            ex = ey = ez = []
+        # spark arc + glow for the first few degrees after the spark
+        gsize = [44, 24, 11]
+        gcol = ["rgba(120,180,255,0.25)", "rgba(190,225,255,0.6)", "white"]
+        if thS - 1 <= th < thS + 9:
+            t = self.tip
+            zz = np.linspace(t[2], t[2] - 5.5, 7)
+            arc = ([t[0] + (2.2 if i % 2 else -2.2) * (0 < i < 6) for i in range(7)], [0.0] * 7, zz.tolist())
+            glow = ([t[0]] * 3, [0.0] * 3, [t[2] - 3] * 3)
+        elif thS + 9 <= th <= thEnd + 10:
+            # explosion flash: a bloom of light whose size follows the burn rate
+            _, dxb = E.wiebe(np.array([th]), thS, cyc["dur"])
+            k = float(np.clip(dxb[0] * cyc["dur"] / 2.2, 0.25, 1.0)) * (1 - np.clip((th - thEnd) / 10, 0, 1) * 0.7)
+            zc = (zpist + pg.yHead) / 2
+            arc = ([], [], [])
+            glow = ([0.0] * 3, [0.0] * 3, [zc] * 3)
+            gsize = [int(230 * k), int(140 * k), int(60 * k)]
+            gcol = ["rgba(255,110,20,0.18)", "rgba(255,170,40,0.35)", "rgba(255,240,170,0.7)"]
+        else:
+            arc = glow = ([], [], [])
+        # intake and exhaust flow through the open valves
+        fx, fy, fz = [], [], []
+        mode = "I" if (th < 0 and Li > 0.02) else "E" if (th > 0 and Le > 0.02 and th >= cyc["thEVO"]) else None
+        if mode:
+            p0, d, rp, L = self.ports[mode]
+            A = p0 + d * L
+            yv = pg.yI if mode == "I" else pg.yE
+            Bt = np.array([0.0, yv, pg.yHead + 0.02 * B])
+            for i in range(self.nflow):
+                s = (i / self.nflow + th / 45.0) % 1.0
+                if mode == "E":
+                    s = 1 - s
+                C = np.array([self.flow_off[i, 0], yv * 0.6 + self.flow_off[i, 1],
+                              pg.yHead - self.flow_depth[i] * (pg.yHead - zpist)])
+                if s < 0.5:
+                    P = A + (Bt - A) * (s / 0.5)
+                else:
+                    P = Bt + (C - Bt) * ((s - 0.5) / 0.5)
+                fx.append(P[0]); fy.append(P[1]); fz.append(P[2])
+        fcol = "#8EC5FF" if mode == "I" else ("#E39A5B" if th < 200 else "#A69C92")
+        crown_glow = float(np.clip((T - 900) / 1800, 0, 0.65))
+        crown = "rgb(%d,%d,%d)" % tuple(int(a + (b - a) * crown_glow) for a, b in zip((199, 201, 209), (255, 120, 40)))
+        return dict(outer=outer, core=core, oc=oc, cc=cc, ember=(ex, ey, ez), arc=arc, glow=glow, gsize=gsize, gcol=gcol,
+                    flow=(fx, fy, fz), fcol=fcol, crown=_cyl_verts([0, 0, zpist - 1.2], [0, 0, 1], B / 2 - 0.9, 1.6),
+                    crown_col=crown)
+
+
+def _comb_traces(cb, m):
+    """Plotly traces (initial) for the combustion extras, in a fixed order."""
+    I, J, K = _SPH_F
+    glow_lt = dict(ambient=1.0, diffuse=0.0, specular=0.0)
+    return [
+        ("crown", _cyl_mesh(m["crown"], m["crown_col"], name="Piston crown")),
+        ("outer", go.Mesh3d(x=m["outer"][:, 0], y=m["outer"][:, 1], z=m["outer"][:, 2], i=I, j=J, k=K, color=m["oc"],
+                            opacity=0.42, lighting=glow_lt, name="Flame front", hoverinfo="name", showscale=False)),
+        ("core", go.Mesh3d(x=m["core"][:, 0], y=m["core"][:, 1], z=m["core"][:, 2], i=I, j=J, k=K, color=m["cc"],
+                           opacity=0.85, lighting=glow_lt, name="Flame core", hoverinfo="name", showscale=False)),
+        ("ember", go.Scatter3d(x=m["ember"][0], y=m["ember"][1], z=m["ember"][2], mode="markers", name="Burning fuel",
+                               marker=dict(size=4, color=cb.ember_col, line=dict(width=0)), hoverinfo="skip", showlegend=False)),
+        ("glow", go.Scatter3d(x=m["glow"][0], y=m["glow"][1], z=m["glow"][2], mode="markers", hoverinfo="skip", showlegend=False,
+                              marker=dict(size=m["gsize"], color=m["gcol"], line=dict(width=0)))),
+        ("arc", go.Scatter3d(x=m["arc"][0], y=m["arc"][1], z=m["arc"][2], mode="lines", line=dict(color="#E8F4FF", width=7),
+                             name="Spark", hoverinfo="skip", showlegend=False)),
+        ("flow", go.Scatter3d(x=m["flow"][0], y=m["flow"][1], z=m["flow"][2], mode="markers", hoverinfo="skip", showlegend=False,
+                              marker=dict(size=5, color=m["fcol"], opacity=0.9, line=dict(width=0)))),
+    ]
+
+
+def _comb_frame(m):
+    return [dict(type="mesh3d", x=m["crown"][:, 0], y=m["crown"][:, 1], z=m["crown"][:, 2], color=m["crown_col"]),
+            dict(type="mesh3d", x=m["outer"][:, 0], y=m["outer"][:, 1], z=m["outer"][:, 2], color=m["oc"]),
+            dict(type="mesh3d", x=m["core"][:, 0], y=m["core"][:, 1], z=m["core"][:, 2], color=m["cc"]),
+            dict(type="scatter3d", x=m["ember"][0], y=m["ember"][1], z=m["ember"][2]),
+            dict(type="scatter3d", x=m["glow"][0], y=m["glow"][1], z=m["glow"][2], marker=dict(size=m["gsize"], color=m["gcol"])),
+            dict(type="scatter3d", x=m["arc"][0], y=m["arc"][1], z=m["arc"][2]),
+            dict(type="scatter3d", x=m["flow"][0], y=m["flow"][1], z=m["flow"][2], marker=dict(color=m["fcol"]))]
+
+
+def _ref(fig, r, c):
+    sp = fig.get_subplot(r, c)
+    return sp.xaxis.plotly_name.replace("axis", ""), sp.yaxis.plotly_name.replace("axis", "")
+
+
+def _arrow(fig, r, c, x0, y0, x1, y1, color):
+    xr, yr = _ref(fig, r, c)
+    fig.add_annotation(x=x1, y=y1, ax=x0, ay=y0, xref=xr, yref=yr, axref=xr, ayref=yr, text="", showarrow=True,
+                       arrowhead=2, arrowsize=1.3, arrowwidth=2.6, arrowcolor=color)
+
+
+def thermo_cycle_figure(g, Di, De, rc, cam, cyc, step=5, height=860):
     F = cyc["full"]
+    th_all = F["theta"]
     pg = _PistonGeom(g, Di, De, rc, cam)
-    fig = make_subplots(rows=2, cols=3, column_widths=[0.46, 0.27, 0.27],
+    cb = _Combustion(pg, cyc)
+    fig = make_subplots(rows=2, cols=3, column_widths=[0.42, 0.29, 0.29],
                         specs=[[{"type": "scene", "rowspan": 2}, {"type": "xy"}, {"type": "xy"}],
                                [None, {"type": "xy"}, {"type": "xy"}]],
-                        subplot_titles=("", "P–V diagram", "Pressure vs time", "Temperature vs time", "Volume vs time"),
-                        horizontal_spacing=0.06, vertical_spacing=0.14)
-    th0 = F["theta"][0]
-    fixed, moving = _piston_traces(pg, th0, "", F["T"][0], show_gas=True)
+                        subplot_titles=("", "P–V diagram (four strokes)", "Cylinder pressure vs crank angle",
+                                        "Cylinder temperature vs crank angle", "Cylinder volume vs crank angle"),
+                        horizontal_spacing=0.06, vertical_spacing=0.15)
+
+    # ---------- 3D cutaway ----------
+    def zpist(th):
+        a, L = pg.a, pg.L
+        t = np.radians(th)
+        return a * np.cos(t) + np.sqrt(L ** 2 - (a * np.sin(t)) ** 2) + pg.ch
+
+    k0 = 0
+    th0 = th_all[k0]
+    fixed, moving = _piston_traces(pg, th0, "", F["T"][k0], show_gas=True)
+    fixed = [t for t in fixed if getattr(t, "name", "") != "Cylinder head"]
+    fixed.append(_box_mesh(_box_verts(lambda x, y, z: np.array([x, y, z]), [-0.65 * pg.B, 0.65 * pg.B], [-0.65 * pg.B, 0.65 * pg.B],
+                                      [pg.yHead, pg.yHead + pg.Hh]), "#A7ADB7", 0.16, "Cylinder head (aluminium)"))
+    fixed += cb.fixed()
+    m0 = cb.moving(th0, F["T"][k0], zpist(th0), F["Li"][k0], F["Le"][k0])
+    moving += _comb_traces(cb, m0)
     for t in fixed:
         fig.add_trace(t, row=1, col=1)
     mov_idx = []
     for _, t in moving:
         fig.add_trace(t, row=1, col=1)
         mov_idx.append(len(fig.data) - 1)
-    t_ms = F["time"]
-    cl = cyc["closed"]
-    tC = (cl["theta"] + 360) / (6 * cyc["rpm"]) * 1000
-    fig.add_trace(go.Scatter(x=F["V"] * 1e6, y=F["P"] / 1e5, mode="lines", line=dict(color="#999", dash="dash"),
-                             name="Gas exchange (approx.)"), row=1, col=2)
-    fig.add_trace(go.Scatter(x=cl["V"] * 1e6, y=cl["P"] / 1e5, mode="lines", line=dict(color=BLUE, width=3),
-                             name="Closed system IVC→EVO"), row=1, col=2)
-    for (y, color, r, c) in ((F["P"] / 1e5, BLUE, 1, 3), (F["T"], ORANGE, 2, 2), (F["V"] * 1e6, "#DDDDDD", 2, 3)):
-        fig.add_vrect(x0=tC[0], x1=tC[-1], fillcolor="#2E4A6B", opacity=0.55, line_width=0, layer="below", row=r, col=c)
-        fig.add_trace(go.Scatter(x=t_ms, y=y, mode="lines", line=dict(color=color, width=2), showlegend=False), row=r, col=c)
-    mk = dict(mode="markers", marker=dict(color="red", size=11, line=dict(color="white", width=1)), showlegend=False)
-    fig.add_trace(go.Scatter(x=[F["V"][0] * 1e6], y=[F["P"][0] / 1e5], **mk), row=1, col=2)
-    fig.add_trace(go.Scatter(x=[t_ms[0]], y=[F["P"][0] / 1e5], **mk), row=1, col=3)
-    fig.add_trace(go.Scatter(x=[t_ms[0]], y=[F["T"][0]], **mk), row=2, col=2)
-    fig.add_trace(go.Scatter(x=[t_ms[0]], y=[F["V"][0] * 1e6], **mk), row=2, col=3)
+    
+    # ---------- 2D plots, colour-coded by stroke ----------
+    V, P, T = F["V"] * 1e6, F["P"] / 1e5, F["T"]
+    segs = _segments(cyc)
+    for key, a, b in segs:
+        msk = (th_all >= np.floor(a)) & (th_all <= np.ceil(b))
+        col, nm = SEG_COL[key], SEG_NAME[key]
+        fig.add_trace(go.Scatter(x=V[msk], y=P[msk], mode="lines", line=dict(color=col, width=3.5), name=nm,
+                                 legendgroup=key), row=1, col=2)
+        for (y, r, c) in ((P, 1, 3), (T, 2, 2), (V, 2, 3)):
+            fig.add_trace(go.Scatter(x=th_all[msk], y=y[msk], mode="lines", line=dict(color=col, width=3), name=nm,
+                                     legendgroup=key, showlegend=False), row=r, col=c)
+        # arrows that show the direction of travel around the loop
+        idx = np.where(msk)[0]
+        if key == "exh":
+            picks = [int(np.argmin(np.abs(th_all - (cyc["thEVO"] + 180) / 2))), int(np.argmin(np.abs(th_all - 270)))]
+        elif key == "comb":
+            picks = [idx[len(idx) // 3]]
+        else:
+            picks = [idx[len(idx) // 2]]
+        for i in picks:
+            j0, j1 = max(i - 3, 0), min(i + 3, len(th_all) - 1)
+            _arrow(fig, 1, 2, V[j0], P[j0], V[j1], P[j1], col)
+            for (y, r, c) in ((P, 1, 3), (T, 2, 2), (V, 2, 3)):
+                _arrow(fig, r, c, th_all[j0], y[j0], th_all[j1], y[j1], col)
+
+    # numbered states as in the textbook Otto-cycle sketch
+    iS = int(np.argmin(np.abs(th_all - cyc["thS"])))
+    iE = int(np.argmin(np.abs(th_all - (cyc["thS"] + cyc["dur"]))))
+    iEVO = int(np.argmin(np.abs(th_all - cyc["thEVO"])))
+    iB = int(np.argmin(np.abs(th_all + 180)))
+    pts = [(0, "0"), (iB, "1"), (iS, "2"), (int(np.argmax(P)), "3"), (iEVO, "4")]
+    fig.add_trace(go.Scatter(x=[V[i] for i, _ in pts], y=[P[i] for i, _ in pts], mode="markers+text",
+                             text=[f"<b>{s}</b>" for _, s in pts], textposition=["bottom left", "bottom right", "middle left", "top right", "top right"],
+                             textfont=dict(color=FG, size=14), marker=dict(color=FG, size=7), showlegend=False, hoverinfo="skip"),
+                  row=1, col=2)
+    Patm = 1.01325
+    fig.add_hline(y=Patm, line=dict(color="#777", dash="dot", width=1), row=1, col=2)
+    xr, yr = _ref(fig, 1, 2)
+    fig.add_annotation(x=V.max(), y=Patm, xref=xr, yref=yr, text="P<sub>atm</sub>", showarrow=False, xanchor="left",
+                       yanchor="bottom", font=dict(color="#AAA", size=11))
+    for lbl, i in (("V<sub>2</sub>", int(np.argmin(V))), ("V<sub>1</sub>", int(np.argmax(V)))):
+        fig.add_vline(x=V[i], line=dict(color="#666", dash="dash", width=1), row=1, col=2)
+        fig.add_annotation(x=V[i], y=0, xref=xr, yref=f"{yr} domain", text=lbl, showarrow=False, yanchor="bottom",
+                           xanchor="left", font=dict(color="#AAA", size=12))
+
+    # stroke bands and spark marker on the crank-angle plots
+    bands = [(-360, -180, "INTAKE", SEG_COL["intake"]), (-180, 0, "COMPRESSION", SEG_COL["comp"]),
+             (0, 180, "POWER", SEG_COL["exp"]), (180, 360, "EXHAUST", SEG_COL["exh"])]
+    for (r, c) in ((1, 3), (2, 2), (2, 3)):
+        for a, b, lbl, col in bands:
+            fig.add_vrect(x0=a, x1=b, fillcolor=col, opacity=0.08, line_width=0, layer="below", row=r, col=c)
+        fig.add_vline(x=cyc["thS"], line=dict(color=SEG_COL["comb"], dash="dot", width=1.5), row=r, col=c)
+    for (r, c) in ((1, 3), (2, 2)):
+        xr, yr = _ref(fig, r, c)
+        for a, b, lbl, col in bands:
+            fig.add_annotation(x=(a + b) / 2, y=1.0, xref=xr, yref=f"{yr} domain", text=f"<b>{lbl}</b>", showarrow=False,
+                               yanchor="top", font=dict(color=col, size=10))
+    xr, yr = _ref(fig, 1, 3)
+    fig.add_annotation(x=cyc["thS"], y=0.82, xref=xr, yref=f"{yr} domain", text="spark", showarrow=False, xanchor="right",
+                       font=dict(color=SEG_COL["comb"], size=11))
+
+    mk = lambda col: dict(mode="markers", marker=dict(color=col, size=13, line=dict(color="white", width=2)), showlegend=False,
+                          hoverinfo="skip")
+    c0 = SEG_COL[_seg_of(th0, cyc)]
+    fig.add_trace(go.Scatter(x=[V[0]], y=[P[0]], **mk(c0)), row=1, col=2)
+    fig.add_trace(go.Scatter(x=[th0], y=[P[0]], **mk(c0)), row=1, col=3)
+    fig.add_trace(go.Scatter(x=[th0], y=[T[0]], **mk(c0)), row=2, col=2)
+    fig.add_trace(go.Scatter(x=[th0], y=[V[0]], **mk(c0)), row=2, col=3)
     mk_idx = list(range(len(fig.data) - 4, len(fig.data)))
+
+    # ---------- frames ----------
+    ks = list(range(0, len(th_all) - 1, step))
+    ks = sorted(set(ks + [int(np.argmin(np.abs(th_all - cyc["thS"]))) + 1]))
     frames = []
-    for k in range(0, len(F["theta"]) - 1, step):
-        th = F["theta"][k]
-        _, mv = _piston_traces(pg, th, "", F["T"][k], show_gas=True)
-        data = _frame_data(mv)
-        data += [dict(type="scatter", x=[F["V"][k] * 1e6], y=[F["P"][k] / 1e5]),
-                 dict(type="scatter", x=[t_ms[k]], y=[F["P"][k] / 1e5]),
-                 dict(type="scatter", x=[t_ms[k]], y=[F["T"][k]]),
-                 dict(type="scatter", x=[t_ms[k]], y=[F["V"][k] * 1e6])]
+    for k in ks:
+        th = th_all[k]
+        _, mv = _piston_traces(pg, th, "", T[k], show_gas=True)
+        m = cb.moving(th, T[k], zpist(th), F["Li"][k], F["Le"][k])
+        data = _frame_data(mv) + _comb_frame(m)
+        col = SEG_COL[_seg_of(th, cyc)]
+        mkr = dict(color=col)
+        data += [dict(type="scatter", x=[V[k]], y=[P[k]], marker=mkr),
+                 dict(type="scatter", x=[th], y=[P[k]], marker=mkr),
+                 dict(type="scatter", x=[th], y=[T[k]], marker=mkr),
+                 dict(type="scatter", x=[th], y=[V[k]], marker=mkr)]
+        xb = cb.burn(th)
+        tag = ("⚡ SPARK  |  " if cyc["thS"] - 1 <= th < cyc["thS"] + 9 else
+               f"🔥 COMBUSTION {xb * 100:.0f}% burned  |  " if 0 < xb < 0.99 and th <= cyc["thS"] + cyc["dur"] else "")
+        for d in data:                                            # 0.1 mm is plenty and keeps the page light
+            for ax in ("x", "y", "z"):
+                if d["type"] in ("mesh3d", "scatter3d") and d.get(ax) is not None and len(d[ax]):
+                    d[ax] = [None if v is None else round(float(v), 1) for v in d[ax]]
         frames.append(go.Frame(data=data, traces=mov_idx + mk_idx, name=f"{int(th)}",
-                               layout=dict(title_text=f"{_stroke(th)} stroke  |  crank angle {int(th)}°  |  "
-                                                      f"P = {F['P'][k] / 1e5:.1f} bar, T = {F['T'][k]:.0f} K")))
+                               layout=dict(title_text=f"{tag}{_stroke(th)} stroke  |  crank angle {int(th)}°  |  "
+                                                      f"P = {P[k]:.1f} bar, T = {T[k]:.0f} K")))
     fig.frames = frames
-    menus, sliders = _play_controls(frames, 60)
-    fig.update_layout(height=height, margin=dict(l=10, r=10, t=60, b=10), paper_bgcolor=BG,
+    menus, sliders = _play_controls(frames, 45)
+    sc = _piston_scene(pg, eye=(1.15, 0.6, 0.3))
+    sc["camera"] = dict(eye=dict(x=1.15, y=0.6, z=0.3), center=dict(x=0, y=0, z=0.06))
+    sc["annotations"] = [
+        dict(x=cb.xp, y=0, z=pg.yHead + 0.66 * pg.B, text="Spark plug", showarrow=False, font=dict(color="#F4F1EA", size=12)),
+        dict(x=0, y=pg.yI - 0.55 * pg.B, z=pg.yHead + 0.55 * pg.B, text="Intake", showarrow=False, font=dict(color=BLUE, size=13)),
+        dict(x=0, y=pg.yE + 0.55 * pg.B, z=pg.yHead + 0.55 * pg.B, text="Exhaust", showarrow=False, font=dict(color=ORANGE, size=13))]
+    sc["yaxis"]["range"] = [-1.25 * pg.B, 1.25 * pg.B]
+    zr = sc["zaxis"]["range"]
+    span = zr[1] - zr[0]
+    sc["aspectratio"] = dict(x=sc["aspectratio"]["x"], y=2.5 * pg.B / span * 1.25, z=1.25)
+    fig.update_layout(height=height, margin=dict(l=10, r=10, t=70, b=10), paper_bgcolor=BG,
                       title=dict(text=f"Intake stroke  |  crank angle {int(th0)}°", x=0.01, font=dict(size=15)),
-                      scene=_piston_scene(pg), legend=dict(orientation="h", x=0.47, y=1.08, font=dict(size=11)),
+                      scene=sc, legend=dict(orientation="h", x=0.43, y=1.10, font=dict(size=11)),
                       updatemenus=menus, sliders=sliders)
-    for (r, c, xt, yt) in ((1, 2, "Volume (cc)", "Pressure (bar)"), (1, 3, "Time (ms)", "Pressure (bar)"),
-                           (2, 2, "Time (ms)", "Temperature (K)"), (2, 3, "Time (ms)", "Volume (cc)")):
-        fig.update_xaxes(title_text=xt, row=r, col=c)
+    ticks = dict(tickvals=[-360, -180, 0, 180, 360], ticktext=["−360<br>TDC", "−180<br>BDC", "0<br>TDC (fire)", "180<br>BDC", "360<br>TDC"])
+    fig.update_xaxes(title_text="Volume (cc)", row=1, col=2)
+    fig.update_yaxes(title_text="Pressure (bar)", row=1, col=2)
+    for (r, c, yt) in ((1, 3, "Pressure (bar)"), (2, 2, "Temperature (K)"), (2, 3, "Volume (cc)")):
+        fig.update_xaxes(title_text="Crank angle (deg)", range=[-360, 360], row=r, col=c, **ticks)
         fig.update_yaxes(title_text=yt, row=r, col=c)
     return _axes_dark(fig)
 
