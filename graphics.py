@@ -960,11 +960,33 @@ def _sphere_faces(nu, nv):
 
 
 _SPH = (12, 20)
+
+
+def _half_shell(r_in, r_out, z0, z1, a0=np.pi / 2, a1=1.5 * np.pi, n=28):
+    """Solid half-tube (a cutaway cylinder wall) between angles a0..a1, with closed ends."""
+    t = np.linspace(a0, a1, n)
+    V = []
+    for r in (r_in, r_out):
+        for z in (z0, z1):
+            V += [[r * np.cos(a), r * np.sin(a), z] for a in t]
+    V = np.array(V)
+    ib0, it0, ob0, ot0 = 0, n, 2 * n, 3 * n
+    I, J, K = [], [], []
+    def quad(a, b, c, d):
+        I.extend([a, a]); J.extend([b, c]); K.extend([c, d])
+    for k in range(n - 1):
+        quad(ib0 + k, ib0 + k + 1, it0 + k + 1, it0 + k)      # inner face
+        quad(ob0 + k, ob0 + k + 1, ot0 + k + 1, ot0 + k)      # outer face
+        quad(it0 + k, it0 + k + 1, ot0 + k + 1, ot0 + k)      # top
+        quad(ib0 + k, ib0 + k + 1, ob0 + k + 1, ob0 + k)      # bottom
+    for k in (0, n - 1):                                         # the two cut faces
+        quad(ib0 + k, ob0 + k, ot0 + k, it0 + k)
+    return V, (I, J, K)
 _SPH_F = _sphere_faces(*_SPH)
 
 
 class _Combustion:
-    """Spark plug, ports, flame kernel, embers and port flow for the Thermo Cycle cutaway [mm]."""
+    """Spark plug, ports, block cutaway, flame kernel and port flow for the Thermo Cycle cutaway [mm]."""
 
     def __init__(self, pg, cyc):
         B = pg.B
@@ -977,7 +999,6 @@ class _Combustion:
         d = rng.normal(size=(42, 3)); d[:, 2] = -np.abs(d[:, 2]) * 0.8
         self.dirs = d / np.linalg.norm(d, axis=1)[:, None]
         self.dscale = 0.85 + 0.35 * rng.random(42)
-        self.ember_col = rng.choice(["#FFF7C2", "#FFD166", "#FF9F1C", "#FF6B1A"], 42).tolist()
         self.nflow = 16
         self.flow_off = rng.uniform(-0.28, 0.28, (self.nflow, 2)) * B
         self.flow_depth = rng.uniform(0.25, 0.9, self.nflow)
@@ -1012,16 +1033,27 @@ class _Combustion:
     # ---- fixed parts -----------------------------------------------------
     def fixed(self):
         pg, B, out = self.pg, self.pg.B, []
-        out.append(_cyl_mesh(_cyl_verts([0, 0, pg.zLin], [0, 0, 1], B / 2 + 0.6, pg.yHead - pg.zLin), "#9FB7CF", 0.10, "Cylinder wall"))
+        V, (I, J, K) = _half_shell(B / 2 + 2.5, B / 2 + 0.2 * B, pg.zLin, pg.yHead)
+        out.append(go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=I, j=J, k=K, color="#5A5F67", flatshading=True,
+                             lighting=dict(ambient=0.45, diffuse=0.9, specular=0.35, roughness=0.5),
+                             name="Engine block (cut away)", hoverinfo="name", showscale=False))
+        V, (I, J, K) = _half_shell(B / 2 + 1.5, B / 2 + 2.5, pg.zLin, pg.yHead)
+        out.append(go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=I, j=J, k=K, color="#B9BEC6", flatshading=False,
+                             lighting=dict(ambient=0.55, diffuse=0.7, specular=0.4, roughness=0.3),
+                             name="Cylinder liner (honed)", hoverinfo="name", showscale=False))
+        out.append(_box_mesh(_box_verts(lambda x, y, z: np.array([x, y, z]), [-0.65 * B, -0.02 * B], [-0.7 * B, 0.7 * B],
+                                        [pg.yHead, pg.yHead + pg.Hh]), "#9AA1AB", 1.0, "Cylinder head (cut away)"))
+        out.append(_box_mesh(_box_verts(lambda x, y, z: np.array([x, y, z]), [-0.02 * B, 0.65 * B], [-0.7 * B, 0.7 * B],
+                                        [pg.yHead, pg.yHead + pg.Hh]), "#A7ADB7", 0.07, "Cylinder head"))
         x = self.xp
         out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead + 0.02 * B], [0, 0, 1], 0.085 * B, 0.12 * B, n=6), "#AEB4BD", 1.0,
                              "Spark plug (hex)", flat=True))
         out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead + 0.14 * B], [0, 0, 1], 0.05 * B, 0.42 * B), "#F4F1EA", 1.0, "Spark plug insulator"))
         out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead + 0.56 * B], [0, 0, 1], 0.03 * B, 0.07 * B), "#6E737C", 1.0, "Plug terminal"))
         out.append(_cyl_mesh(_cyl_verts([x, 0, pg.yHead - 3.0], [0, 0, 1], 1.4, 0.04 * B + 3.0), "#D0D3D8", 1.0, "Electrode"))
-        for w, col in (("I", "#3F6FB5"), ("E", "#9C4A22")):
+        for w, col in (("I", "#5B6E86"), ("E", "#7A5646")):
             p0, d, r, L = self.ports[w]
-            out.append(_cyl_mesh(_cyl_verts(p0, d, r, L), col, 0.38, "Intake port" if w == "I" else "Exhaust port"))
+            out.append(_cyl_mesh(_cyl_verts(p0, d, r, L), col, 0.22, "Intake port" if w == "I" else "Exhaust port"))
         return out
 
     # ---- moving parts ----------------------------------------------------
@@ -1041,30 +1073,13 @@ class _Combustion:
         else:
             outer = core = hide
             oc, cc = "#FF7A1A", "#FFF6C2"
-        # embers: the "micro explosion" thrown out from the flame front
-        if thS <= th <= thEnd and 0.005 < xb < 0.985:
-            r = self.Rmax * xb ** (1 / 3)
-            E_ = self._clip(self.tip + self.dirs * (r * self.dscale)[:, None], zpist)
-            ex, ey, ez = E_[:, 0].tolist(), E_[:, 1].tolist(), E_[:, 2].tolist()
-        else:
-            ex = ey = ez = []
-        # spark arc + glow for the first few degrees after the spark
-        gsize = [44, 24, 11]
-        gcol = ["rgba(120,180,255,0.25)", "rgba(190,225,255,0.6)", "white"]
-        if thS - 1 <= th < thS + 9:
+        # spark: a short arc across the plug gap and a small glow, all inside the chamber
+        gsize, gcol = [16, 8], ["rgba(170,210,255,0.45)", "white"]
+        if thS - 1 <= th < thS + 7:
             t = self.tip
-            zz = np.linspace(t[2], t[2] - 5.5, 7)
-            arc = ([t[0] + (2.2 if i % 2 else -2.2) * (0 < i < 6) for i in range(7)], [0.0] * 7, zz.tolist())
-            glow = ([t[0]] * 3, [0.0] * 3, [t[2] - 3] * 3)
-        elif thS + 9 <= th <= thEnd + 10:
-            # explosion flash: a bloom of light whose size follows the burn rate
-            _, dxb = E.wiebe(np.array([th]), thS, cyc["dur"])
-            k = float(np.clip(dxb[0] * cyc["dur"] / 2.2, 0.25, 1.0)) * (1 - np.clip((th - thEnd) / 10, 0, 1) * 0.7)
-            zc = (zpist + pg.yHead) / 2
-            arc = ([], [], [])
-            glow = ([0.0] * 3, [0.0] * 3, [zc] * 3)
-            gsize = [int(230 * k), int(140 * k), int(60 * k)]
-            gcol = ["rgba(255,110,20,0.18)", "rgba(255,170,40,0.35)", "rgba(255,240,170,0.7)"]
+            zz = np.linspace(t[2], t[2] - 3.5, 5)
+            arc = ([t[0] + (1.2 if i % 2 else -1.2) * (0 < i < 4) for i in range(5)], [0.0] * 5, zz.tolist())
+            glow = ([t[0]] * 2, [0.0] * 2, [t[2] - 1.8] * 2)
         else:
             arc = glow = ([], [], [])
         # intake and exhaust flow through the open valves
@@ -1089,7 +1104,7 @@ class _Combustion:
         fcol = "#8EC5FF" if mode == "I" else ("#E39A5B" if th < 200 else "#A69C92")
         crown_glow = float(np.clip((T - 900) / 1800, 0, 0.65))
         crown = "rgb(%d,%d,%d)" % tuple(int(a + (b - a) * crown_glow) for a, b in zip((199, 201, 209), (255, 120, 40)))
-        return dict(outer=outer, core=core, oc=oc, cc=cc, ember=(ex, ey, ez), arc=arc, glow=glow, gsize=gsize, gcol=gcol,
+        return dict(outer=outer, core=core, oc=oc, cc=cc, arc=arc, glow=glow, gsize=gsize, gcol=gcol,
                     flow=(fx, fy, fz), fcol=fcol, crown=_cyl_verts([0, 0, zpist - 1.2], [0, 0, 1], B / 2 - 0.9, 1.6),
                     crown_col=crown)
 
@@ -1101,17 +1116,15 @@ def _comb_traces(cb, m):
     return [
         ("crown", _cyl_mesh(m["crown"], m["crown_col"], name="Piston crown")),
         ("outer", go.Mesh3d(x=m["outer"][:, 0], y=m["outer"][:, 1], z=m["outer"][:, 2], i=I, j=J, k=K, color=m["oc"],
-                            opacity=0.42, lighting=glow_lt, name="Flame front", hoverinfo="name", showscale=False)),
+                            opacity=0.5, lighting=glow_lt, name="Flame front", hoverinfo="name", showscale=False)),
         ("core", go.Mesh3d(x=m["core"][:, 0], y=m["core"][:, 1], z=m["core"][:, 2], i=I, j=J, k=K, color=m["cc"],
-                           opacity=0.85, lighting=glow_lt, name="Flame core", hoverinfo="name", showscale=False)),
-        ("ember", go.Scatter3d(x=m["ember"][0], y=m["ember"][1], z=m["ember"][2], mode="markers", name="Burning fuel",
-                               marker=dict(size=4, color=cb.ember_col, line=dict(width=0)), hoverinfo="skip", showlegend=False)),
+                           opacity=0.75, lighting=glow_lt, name="Burned gas (hot core)", hoverinfo="name", showscale=False)),
         ("glow", go.Scatter3d(x=m["glow"][0], y=m["glow"][1], z=m["glow"][2], mode="markers", hoverinfo="skip", showlegend=False,
                               marker=dict(size=m["gsize"], color=m["gcol"], line=dict(width=0)))),
-        ("arc", go.Scatter3d(x=m["arc"][0], y=m["arc"][1], z=m["arc"][2], mode="lines", line=dict(color="#E8F4FF", width=7),
+        ("arc", go.Scatter3d(x=m["arc"][0], y=m["arc"][1], z=m["arc"][2], mode="lines", line=dict(color="#E8F4FF", width=4),
                              name="Spark", hoverinfo="skip", showlegend=False)),
         ("flow", go.Scatter3d(x=m["flow"][0], y=m["flow"][1], z=m["flow"][2], mode="markers", hoverinfo="skip", showlegend=False,
-                              marker=dict(size=5, color=m["fcol"], opacity=0.9, line=dict(width=0)))),
+                              marker=dict(size=3, color=m["fcol"], opacity=0.55, line=dict(width=0)))),
     ]
 
 
@@ -1119,7 +1132,6 @@ def _comb_frame(m):
     return [dict(type="mesh3d", x=m["crown"][:, 0], y=m["crown"][:, 1], z=m["crown"][:, 2], color=m["crown_col"]),
             dict(type="mesh3d", x=m["outer"][:, 0], y=m["outer"][:, 1], z=m["outer"][:, 2], color=m["oc"]),
             dict(type="mesh3d", x=m["core"][:, 0], y=m["core"][:, 1], z=m["core"][:, 2], color=m["cc"]),
-            dict(type="scatter3d", x=m["ember"][0], y=m["ember"][1], z=m["ember"][2]),
             dict(type="scatter3d", x=m["glow"][0], y=m["glow"][1], z=m["glow"][2], marker=dict(size=m["gsize"], color=m["gcol"])),
             dict(type="scatter3d", x=m["arc"][0], y=m["arc"][1], z=m["arc"][2]),
             dict(type="scatter3d", x=m["flow"][0], y=m["flow"][1], z=m["flow"][2], marker=dict(color=m["fcol"]))]
@@ -1157,9 +1169,10 @@ def thermo_cycle_figure(g, Di, De, rc, cam, cyc, step=5, height=860):
     k0 = 0
     th0 = th_all[k0]
     fixed, moving = _piston_traces(pg, th0, "", F["T"][k0], show_gas=True)
-    fixed = [t for t in fixed if getattr(t, "name", "") != "Cylinder head"]
-    fixed.append(_box_mesh(_box_verts(lambda x, y, z: np.array([x, y, z]), [-0.65 * pg.B, 0.65 * pg.B], [-0.65 * pg.B, 0.65 * pg.B],
-                                      [pg.yHead, pg.yHead + pg.Hh]), "#A7ADB7", 0.16, "Cylinder head (aluminium)"))
+    fixed = [t for t in fixed if getattr(t, "name", "") not in ("Cylinder head", "Cylinder wall")]
+    for key, t in moving:
+        if key == "gas":
+            t.update(opacity=0.6, flatshading=True, lighting=dict(ambient=1.0, diffuse=0.0, specular=0.0))
     fixed += cb.fixed()
     m0 = cb.moving(th0, F["T"][k0], zpist(th0), F["Li"][k0], F["Le"][k0])
     moving += _comb_traces(cb, m0)
