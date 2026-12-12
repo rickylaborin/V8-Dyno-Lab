@@ -417,8 +417,10 @@ with tabs[3]:
         with st.spinner("Building the animation..."):
             fig, cyc = thermo_fig_cached(inp["disp"], inp["cam"], inp["Di"], inp["De"], inp["rc"], rsel)
         chart(G.set_speed(fig, vspeed), "thermo")
-        st.caption("Press ▶ Start: the cycle repeats until you press ❚❚ Pause. The animation speed slider only changes how fast it plays, not the engine rpm. Gas colour shows temperature (blue = cool, yellow = hottest). Shading marks the closed "
-                   "system (IVC → EVO), where the first law is integrated; the dashed loop is the approximate gas exchange.")
+        st.caption("Press ▶ Start: the cycle repeats until you press ❚❚ Pause. The animation speed slider only changes how fast it plays, not the engine rpm. "
+                   "Colours match the four strokes: green = intake, cyan = compression, red = ignition/combustion, orange = expansion (power), "
+                   "blue = exhaust; arrows show the direction around the loop. In the cutaway, watch the spark, the flame front spreading from the plug, "
+                   "fresh charge flowing in through the intake port and burned gas leaving through the exhaust port. Gas colour shows temperature.")
         cl = cyc["closed"]
         iS = int(np.argmin(np.abs(cl["theta"] - cyc["thS"])))
         iP = int(np.argmax(cl["P"]))
